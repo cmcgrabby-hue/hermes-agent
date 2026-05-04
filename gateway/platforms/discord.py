@@ -1409,7 +1409,7 @@ class DiscordAdapter(BasePlatformAdapter):
         # Hermes wrapper artifacts that occasionally leak through as the
         # entire message body (gateway plumbing — never real content):
         re.compile(r"^\s*Human:\s*\[[^\]]+\]\s*\[?(empty|silent|no response|null)\]?\s*$", re.IGNORECASE),
-        re.compile(r"^\s*(⏳|💾)?\s*(Queued for the next turn|iteration \d+/\d+|Session automatically reset|Background process proc_\w+ finished|Self-improvement review:)", re.IGNORECASE),
+        re.compile(r"^\s*(⏳|💾|⚠️|⚠|↻|↺)?\s*(Queued for the next turn|iteration \d+/\d+|Session automatically reset|Background process proc_\w+ finished|Self-improvement review:|Model returned empty|Empty response from model|Thinking-only response|prefilling to continue|nudging to continue)", re.IGNORECASE),
         # Parenthetical silence narration — entire message is one or more
         # silence-indicator phrases inside parens, joined by punctuation.
         # Catches "(silent)", "(Standing by.)", "(Standing by. No action needed.)" etc.
