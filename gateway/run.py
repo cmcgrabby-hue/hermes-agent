@@ -12911,6 +12911,18 @@ class GatewayRunner:
             if _msn:
                 message = _msn + "\n\n" + message
 
+            # Prepend pending scaffolding-filter feedback note (Layer 2 of the
+            # 2026-05-02 silence-loop fix).  Set by the platform adapter when
+            # a previous outbound was dropped by the scaffolding-leak filter
+            # AND that outbound was a reply to an explicit @-mention of this
+            # bot.  Tells the agent its prior reply got filtered so it retries
+            # with substantive content (or truly emits zero bytes) instead of
+            # silently re-failing.  Keyed by source.chat_id (per-channel).
+            _pending_filter = getattr(self, '_pending_filter_notes', {})
+            _fbn = _pending_filter.pop(source.chat_id, None) if source.chat_id else None
+            if _fbn:
+                message = _fbn + "\n\n" + message
+
             # Auto-continue: if the loaded history ends with a tool result,
             # the previous agent turn was interrupted mid-work (gateway
             # restart, crash, SIGTERM).  Prepend a system note so the model
