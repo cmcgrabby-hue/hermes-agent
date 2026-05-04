@@ -1409,7 +1409,20 @@ class DiscordAdapter(BasePlatformAdapter):
         # Hermes wrapper artifacts that occasionally leak through as the
         # entire message body (gateway plumbing — never real content):
         re.compile(r"^\s*Human:\s*\[[^\]]+\]\s*\[?(empty|silent|no response|null)\]?\s*$", re.IGNORECASE),
-        re.compile(r"^\s*(⏳|💾|⚠️|⚠|↻|↺)?\s*(Queued for the next turn|iteration \d+/\d+|Session automatically reset|Background process proc_\w+ finished|Self-improvement review:|Model returned empty|Empty response from model|Thinking-only response|prefilling to continue|nudging to continue)", re.IGNORECASE),
+        re.compile(r"^\s*(⏳|💾|⚠️|⚠|↻|↺)?\s*(Queued for the next turn|iteration \d+/\d+|Session automatically reset|Background process proc_\w+ finished|Self-improvement review:|Model returned empty|Empty response from model|Thinking-only response|prefilling to continue|nudging to continue|The model returned no response|try again or rephrase your question)", re.IGNORECASE),
+        # Meta-narration about empty responses / wrapper warnings.  Catches
+        # cases where an agent's model ANALYZES its own (or a peer's) empty
+        # turn or wrapper-warning leak as if it were content — generating a
+        # substantive-sounding sentence that's actually pure plumbing
+        # commentary.  Hit Reagan on 2026-05-04 with phrases like
+        # "No tool calls executed in my last turn — that was a deliberate
+        # empty response" and "the wrapper's empty-response warning being
+        # echoed back as if it were chat".  These are not real coordination
+        # content; they should not reach Discord.
+        re.compile(r"^\s*No tool calls (executed|run|made)?\s*(in (my|your) last turn|in this turn)", re.IGNORECASE),
+        re.compile(r"\bwrapper'?s?\s+(empty[\-\s]response\s+)?warning\b.*\b(false positive|echoed back|noise|plumbing)\b", re.IGNORECASE | re.DOTALL),
+        re.compile(r"\b(was|is)\s+(a\s+)?deliberate empty response\b", re.IGNORECASE),
+        re.compile(r"\becho(ed|ing)?\s+back\s+as\s+if\s+it\s+were\s+chat\b", re.IGNORECASE),
         # Parenthetical silence narration — entire message is one or more
         # silence-indicator phrases inside parens, joined by punctuation.
         # Catches "(silent)", "(Standing by.)", "(Standing by. No action needed.)" etc.
