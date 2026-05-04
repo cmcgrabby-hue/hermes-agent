@@ -794,7 +794,27 @@ class DiscordAdapter(BasePlatformAdapter):
                     if allow_bots == "none":
                         return
                     elif allow_bots == "mentions":
-                        if not self._client.user or self._client.user not in message.mentions:
+                        # Bypass: also allow if this is a Discord native reply
+                        # to one of our own messages.  The require_mention check
+                        # downstream already honors `_is_reply_to_self`, but the
+                        # bot-allowance gate runs FIRST — so without this bypass,
+                        # an inbound that's a contextual reply (no <@bot_id> in
+                        # body) gets dropped here before the require_mention path
+                        # can permit it.  This is the silent-drop bug that hit
+                        # both Jess and Aly on 2026-05-04 when Reagan replied
+                        # without a literal mention or with a stale bot ID
+                        # (rendered as "@unknown-user" in Discord).
+                        _self_in_mentions = (
+                            adapter_self._client is not None
+                            and adapter_self._client.user is not None
+                            and adapter_self._client.user in message.mentions
+                        )
+                        _is_reply_to_self_for_allowance = False
+                        if message.reference is not None and adapter_self._client is not None and adapter_self._client.user is not None:
+                            _ref_msg = getattr(message.reference, "resolved", None)
+                            if isinstance(_ref_msg, discord.Message):
+                                _is_reply_to_self_for_allowance = _ref_msg.author == adapter_self._client.user
+                        if not _self_in_mentions and not _is_reply_to_self_for_allowance:
                             return
                     # "all" falls through; bot is permitted — skip the
                     # human-user allowlist below (bots aren't in it).
