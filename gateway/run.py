@@ -3077,7 +3077,15 @@ class GatewayRunner:
         # Start background kanban notifier — delivers `completed`, `blocked`,
         # `spawn_auto_blocked`, and `crashed` events to gateway subscribers
         # so human-in-the-loop workflows hear back without polling.
-        asyncio.create_task(self._kanban_notifier_watcher())
+        # Honours HERMES_KANBAN_NOTIFY_IN_GATEWAY env var (default: enabled).
+        # Set to 0/false on non-canonical profiles when multiple gateways
+        # share one kanban.db — otherwise every gateway posts every event,
+        # producing N× duplicate Discord pings.
+        _notify_env = os.environ.get("HERMES_KANBAN_NOTIFY_IN_GATEWAY", "").strip().lower()
+        if _notify_env in ("0", "false", "no", "off"):
+            logger.info("kanban notifier: disabled via HERMES_KANBAN_NOTIFY_IN_GATEWAY env")
+        else:
+            asyncio.create_task(self._kanban_notifier_watcher())
 
         # Start background kanban dispatcher — spawns workers for ready
         # tasks. Gated by `kanban.dispatch_in_gateway` (default True).
