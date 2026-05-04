@@ -12941,6 +12941,64 @@ class GatewayRunner:
             if _fbn:
                 message = _fbn + "\n\n" + message
 
+            # Auto-prepend channel scrollback for stale-context group sessions
+            # (2026-05-04 fix).  When an agent is pinged in a group channel,
+            # they often lack context for what was discussed before the ping
+            # (e.g., Reagan pinged in #assets-and-clips after a Kade↔Cece
+            # thread happened there — Reagan's session is fresh, she has
+            # zero context for the ping).  Auto-fetch last 30 channel
+            # messages via the profile's channel_context.py and prepend to
+            # the user message.  Throttled per channel via TTL so active
+            # conversations don't burn tokens on every re-injection.
+            #
+            # Skip for DMs (no need — Kade is the only speaker), skip when
+            # the script is missing, skip when the platform isn't Discord
+            # (other platforms can be added later via the same pattern).
+            # Disable per-profile via HERMES_CHANNEL_CONTEXT_AUTO_INJECT=false.
+            if (
+                source.chat_id
+                and getattr(source, "chat_type", "") == "group"
+                and getattr(source, "platform", None) is not None
+                and str(getattr(source.platform, "value", source.platform)).lower() == "discord"
+                and os.getenv("HERMES_CHANNEL_CONTEXT_AUTO_INJECT", "true").lower() not in ("false", "0", "no", "off")
+            ):
+                if not hasattr(self, "_channel_context_last_injected"):
+                    self._channel_context_last_injected = {}
+                _ttl_s = float(os.getenv("HERMES_CHANNEL_CONTEXT_TTL_S", "1800"))  # 30 min
+                _last_inject = self._channel_context_last_injected.get(source.chat_id, 0.0)
+                _now = time.time()
+                if _now - _last_inject >= _ttl_s:
+                    try:
+                        import subprocess
+                        from pathlib import Path as _Path
+                        _hermes_home = os.getenv("HERMES_HOME") or str(_Path.home() / ".hermes")
+                        _script = _Path(_hermes_home) / "scripts" / "channel_context.py"
+                        if _script.exists():
+                            _result = subprocess.run(
+                                ["python3", str(_script), str(source.chat_id), "30"],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            if _result.returncode == 0 and _result.stdout.strip():
+                                _ctx_body = _result.stdout.strip()
+                                # Cap at ~8k chars so token cost is bounded
+                                if len(_ctx_body) > 8000:
+                                    _ctx_body = _ctx_body[:8000] + "\n\n[... context truncated at 8k chars; run channel_context.py yourself for more ...]"
+                                _ctx_header = (
+                                    "[Auto-loaded channel scrollback so you have context for what "
+                                    "was discussed before this ping. If you need older messages, "
+                                    "run channel_context.py yourself with a higher limit.]\n\n"
+                                )
+                                message = _ctx_header + _ctx_body + "\n\n---\n\n" + message
+                                self._channel_context_last_injected[source.chat_id] = _now
+                                logger.info(
+                                    "Auto-prepended channel scrollback (%d chars) for chat=%s, ttl=%.0fs",
+                                    len(_ctx_header) + len(_ctx_body), source.chat_id, _ttl_s,
+                                )
+                    except Exception as _ctx_err:
+                        logger.debug("Channel context auto-prepend failed: %s", _ctx_err)
+
             # Auto-continue: if the loaded history ends with a tool result,
             # the previous agent turn was interrupted mid-work (gateway
             # restart, crash, SIGTERM).  Prepend a system note so the model
