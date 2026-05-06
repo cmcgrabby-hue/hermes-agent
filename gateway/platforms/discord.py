@@ -814,7 +814,30 @@ class DiscordAdapter(BasePlatformAdapter):
                             _ref_msg = getattr(message.reference, "resolved", None)
                             if isinstance(_ref_msg, discord.Message):
                                 _is_reply_to_self_for_allowance = _ref_msg.author == adapter_self._client.user
-                        if not _self_in_mentions and not _is_reply_to_self_for_allowance:
+                        # Chunked-message continuation bypass (2026-05-06):
+                        # If a sending bot split their reply across (N/M)
+                        # chunks and only the FIRST chunk had the literal
+                        # @mention, parts 2..M arrive without a mention and
+                        # would normally be dropped here — leaving part 1
+                        # held in the chunk buffer forever, never processed.
+                        # Allow continuation: if this msg has a chunk marker
+                        # AND we already have a held buffer for (chat, author),
+                        # accept it as part of the already-permitted sequence.
+                        # Safe: requires a prior properly-mentioned part 1 to
+                        # establish the buffer — no random bot can bypass by
+                        # just adding "(2/2)" to a fresh message.
+                        _is_chunked_continuation = False
+                        try:
+                            _chunk_match = adapter_self._CHUNK_MARKER_RX.search(message.content or "")
+                            if _chunk_match:
+                                _buf_key = (str(message.channel.id), str(message.author.id))
+                                if _buf_key in adapter_self._chunk_buffers:
+                                    _is_chunked_continuation = True
+                        except Exception:
+                            # Buffer access shouldn't ever throw, but never
+                            # let this defensive bypass break the gate.
+                            pass
+                        if not _self_in_mentions and not _is_reply_to_self_for_allowance and not _is_chunked_continuation:
                             return
                     # "all" falls through; bot is permitted — skip the
                     # human-user allowlist below (bots aren't in it).
