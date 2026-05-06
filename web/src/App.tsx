@@ -80,6 +80,14 @@ function RootRedirect() {
   return <Navigate to="/sessions" replace />;
 }
 
+function UnknownRouteFallback({ pluginsLoading }: { pluginsLoading: boolean }) {
+  if (pluginsLoading) {
+    // Render nothing during the plugin-load window — a spinner here would just flash.
+    return null;
+  }
+  return <Navigate to="/sessions" replace />;
+}
+
 const CHAT_NAV_ITEM: NavItem = {
   path: "/chat",
   labelKey: "chat",
@@ -580,18 +588,12 @@ export default function App() {
                   {routes.map(({ key, path, element }) => (
                     <Route key={key} path={path} element={element} />
                   ))}
-                  {/*
-                   * Only fire the catch-all redirect once plugin manifests
-                   * have loaded — otherwise a fresh deep-link to a plugin
-                   * route (e.g. /kanban) hits this before its <Route> is
-                   * registered and gets bounced to /sessions.
-                   */}
-                  {!pluginsLoading && (
-                    <Route
-                      path="*"
-                      element={<Navigate to="/sessions" replace />}
-                    />
-                  )}
+                  <Route
+                    path="*"
+                    element={
+                      <UnknownRouteFallback pluginsLoading={pluginsLoading} />
+                    }
+                  />
                 </Routes>
 
                 {embeddedChat &&
