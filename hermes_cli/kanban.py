@@ -859,6 +859,10 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_gc.add_argument("--log-retention-days", type=int, default=30,
                       help="Delete worker log files older than N days (default: 30)")
 
+    # audit-verify: source-bytes verifier for audit-class tasks.
+    from . import audit_verify as _av  # local import to avoid CLI-level cycle
+    _av.add_audit_verify_parser(sub)
+
     kanban_parser.set_defaults(_kanban_parser=kanban_parser)
     return kanban_parser
 
@@ -975,6 +979,9 @@ def kanban_command(args: argparse.Namespace) -> int:
             "decompose":  _cmd_decompose,
             "gc":       _cmd_gc,
         }
+        # audit-verify is added via its module CLI parser registrar.
+        from . import audit_verify as _av
+        handlers["audit-verify"] = _av.cmd_audit_verify
         handler = handlers.get(action)
         if not handler:
             print(f"kanban: unknown action {action!r}", file=sys.stderr)

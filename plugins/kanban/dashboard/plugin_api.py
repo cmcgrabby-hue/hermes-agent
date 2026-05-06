@@ -479,7 +479,18 @@ def get_board(
             columns[col].append(d)
 
         # Stable per-column ordering already applied by list_tasks
-        # (priority DESC, created_at ASC), keep as-is.
+        # (priority DESC, created_at ASC), keep as-is — EXCEPT for the
+        # "done" column, where the user wants most-recently-completed tasks
+        # at the top. Re-sort by completed_at DESC (falling back to
+        # created_at for legacy rows missing completed_at).
+        if "done" in columns:
+            columns["done"].sort(
+                key=lambda d: -(d.get("completed_at") or d.get("created_at") or 0)
+            )
+        if "archived" in columns:
+            columns["archived"].sort(
+                key=lambda d: -(d.get("completed_at") or d.get("created_at") or 0)
+            )
 
         # List of known tenants for the UI filter dropdown.
         tenants = [
