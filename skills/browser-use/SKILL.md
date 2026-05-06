@@ -1,6 +1,6 @@
 ---
 name: browser-use
-description: "Browser Use cloud API (browser_use_sdk + REST). Correct import path for v3.5+, working /api/v3/ endpoint shape, X-Browser-Use-API-Key header, and start_remote_daemon usage from the browser-harness CLI. Load whenever the task involves browser_use_sdk, BrowserUse client, BROWSER_USE_API_KEY, bu_ keys, /v3/ endpoints, or start_remote_daemon."
+description: "Browser Use cloud API. Correct browser_use_sdk import path (top-level, not .v3 subpath), real REST base path /api/v2/ for tasks (NOT /api/v3/ — that's mostly 404), X-Browser-Use-API-Key header, Python venv requirement (>=3.10), per-task profile attachment with --profile-id, and start_remote_daemon usage from the browser-harness CLI. Load whenever the task involves Browser Use cloud, browser_use_sdk, BrowserUse client, BROWSER_USE_API_KEY, bu_ keys, BU profiles, agent.market, or start_remote_daemon."
 version: 1.0.0
 metadata:
   hermes:
