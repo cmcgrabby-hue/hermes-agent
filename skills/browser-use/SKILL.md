@@ -83,41 +83,60 @@ async def run():
 asyncio.run(run())
 ```
 
+## Python version requirement
+
+The `browser-use-sdk` package uses PEP 604 union syntax (`str | None`) which requires **Python ≥ 3.10**. On macOS, the system `python3` is **3.9** — that won't work. Always use the Hermes venv Python:
+
+```bash
+# WRONG (system Python 3.9, will fail on import):
+python3 -c "from browser_use_sdk import BrowserUse"
+
+# RIGHT:
+~/.hermes/hermes-agent/venv/bin/python3 -c "from browser_use_sdk import BrowserUse"
+```
+
+If you're invoking from your terminal toolset, prefix with the absolute path. Or use the venv shebang in any standalone script: `#!/Users/crabbymcgrabby/.hermes/hermes-agent/venv/bin/python3`.
+
 ## Correct raw HTTP calls
 
-**Base URL:** `https://api.browser-use.com/api/v3/` — note the `/api/` prefix. Bare `/v3/` returns 404.
+**Base URL:** `https://api.browser-use.com/api/v2/` — note **v2**, not v3. `llms.txt` says "always use v3" but that's aspirational: only `/api/v3/sessions` and `/api/v3/profiles` actually exist on v3 right now (and the response shape differs from v2). The SDK and every other endpoint live on v2. Use v2 unless you specifically need a v3-only feature.
 
-**Header:** `X-Browser-Use-API-Key: bu_...` — `Authorization: Bearer ...` is silently rejected (also 404, not 401).
+**Header:** `X-Browser-Use-API-Key: bu_...` — `Authorization: Bearer ...` is silently rejected (404, not 401).
 
 ```bash
 # List sessions
 curl -H "X-Browser-Use-API-Key: $BROWSER_USE_API_KEY" \
-  https://api.browser-use.com/api/v3/sessions
+  https://api.browser-use.com/api/v2/sessions
 
 # Create a task
 curl -X POST \
   -H "X-Browser-Use-API-Key: $BROWSER_USE_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"task":"Visit example.com and report the page title"}' \
-  https://api.browser-use.com/api/v3/tasks
+  https://api.browser-use.com/api/v2/tasks
 
 # Get task status
 curl -H "X-Browser-Use-API-Key: $BROWSER_USE_API_KEY" \
-  https://api.browser-use.com/api/v3/tasks/<task_id>
+  https://api.browser-use.com/api/v2/tasks/<task_id>
 ```
 
-## Verified endpoints
+## Verified endpoints (live tested 2026-05-06)
 
-| Method | Path | Returns |
+| Method | Path | Status |
 |---|---|---|
-| `GET` | `/api/v3/sessions` | `SessionListResponse { items[], total, page, pageSize }` |
-| `POST` | `/api/v3/sessions` | New session |
-| `GET` | `/api/v3/sessions/<id>` | Session detail (output, status, screenshots, costs) |
-| `POST` | `/api/v3/tasks` | Create a task |
-| `GET` | `/api/v3/tasks/<id>` | Task detail |
-| `GET` | `/api/v3/profiles` | Saved browser profiles |
+| `GET` | `/api/v2/sessions` | ✅ `{ items[], totalItems, pageNumber, pageSize }` |
+| `POST` | `/api/v2/sessions` | ✅ create new session |
+| `GET` | `/api/v2/tasks` | ✅ list — same shape as sessions |
+| `POST` | `/api/v2/tasks` | ✅ create new task |
+| `GET` | `/api/v2/tasks/<id>` | ✅ task detail |
+| `GET` | `/api/v2/profiles` | ✅ saved browser profiles |
+| `GET` | `/api/v2/skills` | ✅ deterministic-rerun skills |
+| `GET` | `/api/v3/sessions` | ⚠️ exists but different shape `{"sessions":[...]}` — not what the SDK uses |
+| `GET` | `/api/v3/profiles` | ⚠️ same shape as v2 |
+| `GET` | `/api/v3/tasks` | ❌ 404 |
+| `GET` | `/api/v3/skills` | ❌ 404 |
 
-`/api/v3/users/me` and `/api/v3/agent` do **not** exist — those were guesses, they 404.
+The SDK transparently uses v2 for everything, so if you're calling through the SDK you don't need to think about this. Only matters when curling raw.
 
 ## Using browser-harness in remote mode (CLI from terminal toolset)
 
