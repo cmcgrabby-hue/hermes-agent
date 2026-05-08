@@ -981,6 +981,53 @@ class DiscordAdapter(BasePlatformAdapter):
                                 message.content = _combined  # type: ignore[misc]
                             except Exception as _e:
                                 logger.warning("[%s] Could not synthesize chunked content: %s", adapter_self.name, _e)
+                        # Re-derive message.mentions from the combined content
+                        # (2026-05-07 SL-LOOPFIX). Discord populated the parsed
+                        # mention list only from the FINAL chunk's body; if a
+                        # `<@bot_id>` token lived in chunk 1 (typical when an
+                        # agent prefixes "@Reagan <long reply>"), the parsed
+                        # list lost it after combine — which silently dropped
+                        # the message at _handle_message's require_mention
+                        # check (mention-tracker fires on substring, but the
+                        # require_mention check uses message.mentions). Re-
+                        # parse and union with whatever Discord already had.
+                        try:
+                            _mention_ids = set(re.findall(r"<@!?(\d+)>", _combined))
+                            if _mention_ids:
+                                _new_mentions = list(getattr(message, "mentions", []) or [])
+                                _existing_ids = {str(getattr(u, "id", "")) for u in _new_mentions}
+                                _client = adapter_self._client
+                                _guild = getattr(message, "guild", None)
+                                for _uid_str in _mention_ids:
+                                    if _uid_str in _existing_ids:
+                                        continue
+                                    try:
+                                        _uid = int(_uid_str)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    _user = None
+                                    if _client is not None:
+                                        _user = _client.get_user(_uid)
+                                    if _user is None and _guild is not None:
+                                        _user = _guild.get_member(_uid)
+                                    if _user is not None:
+                                        _new_mentions.append(_user)
+                                        _existing_ids.add(_uid_str)
+                                try:
+                                    object.__setattr__(message, "mentions", _new_mentions)
+                                except Exception:
+                                    try:
+                                        message.mentions = _new_mentions  # type: ignore[misc]
+                                    except Exception as _e:
+                                        logger.debug(
+                                            "[%s] Could not re-derive mentions on chunked message: %s",
+                                            adapter_self.name, _e,
+                                        )
+                        except Exception as _e:
+                            logger.debug(
+                                "[%s] Chunked mention re-derivation skipped: %s",
+                                adapter_self.name, _e,
+                            )
                         logger.info(
                             "[%s] Chunked-inbound flush: combined %d/%d chunks into one inbound (chat=%s, author=%s, total_chars=%d)",
                             adapter_self.name, len(_have), _m, message.channel.id, message.author.id, len(_combined),
