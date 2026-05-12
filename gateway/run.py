@@ -14241,6 +14241,11 @@ class GatewayRunner:
 
         def progress_callback(event_type: str, tool_name: str = None, preview: str = None, args: dict = None, **kwargs):
             """Callback invoked by agent on tool lifecycle events."""
+            if event_type == "tool.completed":
+                logger.info(
+                    "tool timing: tool=%s duration=%.2fs chat=%s",
+                    tool_name or "?", kwargs.get("duration") or 0.0, source.chat_id or "unknown",
+                )
             if not progress_queue or not _run_still_current():
                 return
 
