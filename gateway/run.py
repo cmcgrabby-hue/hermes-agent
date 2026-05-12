@@ -3664,7 +3664,15 @@ class GatewayRunner:
         # Start background kanban notifier — delivers `completed`, `blocked`,
         # `spawn_auto_blocked`, and `crashed` events to gateway subscribers
         # so human-in-the-loop workflows hear back without polling.
-        asyncio.create_task(self._kanban_notifier_watcher())
+        # Honours HERMES_KANBAN_NOTIFY_IN_GATEWAY env var (default: enabled).
+        # Set to 0/false on non-canonical profiles when multiple gateways
+        # share one kanban.db — otherwise every gateway posts every event,
+        # producing N× duplicate Discord pings.
+        _notify_env = os.environ.get("HERMES_KANBAN_NOTIFY_IN_GATEWAY", "").strip().lower()
+        if _notify_env in ("0", "false", "no", "off"):
+            logger.info("kanban notifier: disabled via HERMES_KANBAN_NOTIFY_IN_GATEWAY env")
+        else:
+            asyncio.create_task(self._kanban_notifier_watcher())
 
         # Start background kanban dispatcher — spawns workers for ready
         # tasks. Gated by `kanban.dispatch_in_gateway` (default True).
@@ -4270,6 +4278,16 @@ class GatewayRunner:
                         # worker that did the work. Makes fleets (where one
                         # chat subscribes to many tasks) legible at a glance.
                         who = (task.assignee if task and task.assignee else None)
+                        # Real Discord mention for the SUBSCRIBER's user_id
+                        # (the human/agent who asked to be pinged), separate
+                        # from the assignee tag. On Discord, <@id> fires a
+                        # notification; on other platforms we leave it blank
+                        # since the syntax differs.
+                        sub_user_id = sub.get("user_id")
+                        if sub_user_id and platform_str == "discord":
+                            mention = f"<@{sub_user_id}> "
+                        else:
+                            mention = ""
                         tag = f"@{who} " if who else ""
                         if kind == "completed":
                             # Prefer the run's summary (the worker's
@@ -4288,25 +4306,25 @@ class GatewayRunner:
                                 r = task.result.strip().splitlines()[0][:160]
                                 handoff = f"\n{r}"
                             msg = (
-                                f"✔ {tag}Kanban {sub['task_id']} done"
+                                f"{mention}✔ {tag}Kanban {sub['task_id']} done"
                                 f" — {title}{handoff}"
                             )
                         elif kind == "blocked":
                             reason = ""
                             if ev.payload and ev.payload.get("reason"):
                                 reason = f": {str(ev.payload['reason'])[:160]}"
-                            msg = f"⏸ {tag}Kanban {sub['task_id']} blocked{reason}"
+                            msg = f"{mention}⏸ {tag}Kanban {sub['task_id']} blocked{reason}"
                         elif kind == "gave_up":
                             err = ""
                             if ev.payload and ev.payload.get("error"):
                                 err = f"\n{str(ev.payload['error'])[:200]}"
                             msg = (
-                                f"✖ {tag}Kanban {sub['task_id']} gave up "
+                                f"{mention}✖ {tag}Kanban {sub['task_id']} gave up "
                                 f"after repeated spawn failures{err}"
                             )
                         elif kind == "crashed":
                             msg = (
-                                f"✖ {tag}Kanban {sub['task_id']} worker crashed "
+                                f"{mention}✖ {tag}Kanban {sub['task_id']} worker crashed "
                                 f"(pid gone); dispatcher will retry"
                             )
                         elif kind == "timed_out":
@@ -4314,7 +4332,7 @@ class GatewayRunner:
                             if ev.payload and ev.payload.get("limit_seconds"):
                                 limit = int(ev.payload["limit_seconds"])
                             msg = (
-                                f"⏱ {tag}Kanban {sub['task_id']} timed out "
+                                f"{mention}⏱ {tag}Kanban {sub['task_id']} timed out "
                                 f"(max_runtime={limit}s); will retry"
                             )
                         else:
@@ -15082,6 +15100,76 @@ class GatewayRunner:
             _msn = _pending_notes.pop(session_key, None) if session_key else None
             if _msn:
                 message = _msn + "\n\n" + message
+
+            # Prepend pending scaffolding-filter feedback note (Layer 2 of the
+            # 2026-05-02 silence-loop fix).  Set by the platform adapter when
+            # a previous outbound was dropped by the scaffolding-leak filter
+            # AND that outbound was a reply to an explicit @-mention of this
+            # bot.  Tells the agent its prior reply got filtered so it retries
+            # with substantive content (or truly emits zero bytes) instead of
+            # silently re-failing.  Keyed by source.chat_id (per-channel).
+            _pending_filter = getattr(self, '_pending_filter_notes', {})
+            _fbn = _pending_filter.pop(source.chat_id, None) if source.chat_id else None
+            if _fbn:
+                message = _fbn + "\n\n" + message
+
+            # Auto-prepend channel scrollback for stale-context group sessions
+            # (2026-05-04 fix).  When an agent is pinged in a group channel,
+            # they often lack context for what was discussed before the ping
+            # (e.g., Reagan pinged in #assets-and-clips after a Kade↔Cece
+            # thread happened there — Reagan's session is fresh, she has
+            # zero context for the ping).  Auto-fetch last 30 channel
+            # messages via the profile's channel_context.py and prepend to
+            # the user message.  Throttled per channel via TTL so active
+            # conversations don't burn tokens on every re-injection.
+            #
+            # Skip for DMs (no need — Kade is the only speaker), skip when
+            # the script is missing, skip when the platform isn't Discord
+            # (other platforms can be added later via the same pattern).
+            # Disable per-profile via HERMES_CHANNEL_CONTEXT_AUTO_INJECT=false.
+            if (
+                source.chat_id
+                and getattr(source, "chat_type", "") == "group"
+                and getattr(source, "platform", None) is not None
+                and str(getattr(source.platform, "value", source.platform)).lower() == "discord"
+                and os.getenv("HERMES_CHANNEL_CONTEXT_AUTO_INJECT", "true").lower() not in ("false", "0", "no", "off")
+            ):
+                if not hasattr(self, "_channel_context_last_injected"):
+                    self._channel_context_last_injected = {}
+                _ttl_s = float(os.getenv("HERMES_CHANNEL_CONTEXT_TTL_S", "1800"))  # 30 min
+                _last_inject = self._channel_context_last_injected.get(source.chat_id, 0.0)
+                _now = time.time()
+                if _now - _last_inject >= _ttl_s:
+                    try:
+                        import subprocess
+                        from pathlib import Path as _Path
+                        _hermes_home = os.getenv("HERMES_HOME") or str(_Path.home() / ".hermes")
+                        _script = _Path(_hermes_home) / "scripts" / "channel_context.py"
+                        if _script.exists():
+                            _result = subprocess.run(
+                                ["python3", str(_script), str(source.chat_id), "30"],
+                                capture_output=True,
+                                text=True,
+                                timeout=10,
+                            )
+                            if _result.returncode == 0 and _result.stdout.strip():
+                                _ctx_body = _result.stdout.strip()
+                                # Cap at ~8k chars so token cost is bounded
+                                if len(_ctx_body) > 8000:
+                                    _ctx_body = _ctx_body[:8000] + "\n\n[... context truncated at 8k chars; run channel_context.py yourself for more ...]"
+                                _ctx_header = (
+                                    "[Auto-loaded channel scrollback so you have context for what "
+                                    "was discussed before this ping. If you need older messages, "
+                                    "run channel_context.py yourself with a higher limit.]\n\n"
+                                )
+                                message = _ctx_header + _ctx_body + "\n\n---\n\n" + message
+                                self._channel_context_last_injected[source.chat_id] = _now
+                                logger.info(
+                                    "Auto-prepended channel scrollback (%d chars) for chat=%s, ttl=%.0fs",
+                                    len(_ctx_header) + len(_ctx_body), source.chat_id, _ttl_s,
+                                )
+                    except Exception as _ctx_err:
+                        logger.debug("Channel context auto-prepend failed: %s", _ctx_err)
 
             # Auto-continue: if the loaded history ends with a tool result,
             # the previous agent turn was interrupted mid-work (gateway

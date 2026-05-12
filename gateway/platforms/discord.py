@@ -565,6 +565,112 @@ class DiscordAdapter(BasePlatformAdapter):
         # chunk only, default), "all" (reply-reference on every chunk).
         self._reply_to_mode: str = getattr(config, 'reply_to_mode', 'first') or 'first'
         self._slash_commands: bool = self.config.extra.get("slash_commands", True)
+        # Content-based bot duplicate guard (HERMES_BOT_DUPLICATE_GUARD).
+        # Per-(channel, author) rolling buffer of the last N message bodies.
+        # If the same bot has emitted the same body N-1 times in a row in this
+        # channel, the next byte-identical send from that bot is suppressed.
+        # Per-author keying (vs per-channel) catches A/B/A/B alternating
+        # echo loops where each side is byte-identical to its own previous,
+        # which the per-channel variant missed (Reagan ↔ Jess 2026-05-02).
+        # Set to 0 to disable.  Default: 3.
+        _dup_guard_n = int(os.getenv("HERMES_BOT_DUPLICATE_GUARD", "3"))
+        self._bot_dup_guard_n: int = max(0, _dup_guard_n)
+        # (channel_id, author_id) -> deque of trimmed bot message strings
+        from collections import deque as _deque
+        self._bot_dup_buffers: Dict[Tuple[str, str], Any] = defaultdict(
+            lambda: _deque(maxlen=self._bot_dup_guard_n)
+        )
+        # Consecutive bot-message streak counter (HERMES_BOT_LOOP_THRESHOLD).
+        # Counts consecutive bot-authored messages per channel (including our
+        # own outgoing messages); resets to 0 when a human speaks.  When the
+        # streak reaches the threshold, the next incoming bot message is
+        # suppressed and a warning is logged.  Set to 0 to disable.  Default: 3.
+        _loop_threshold = int(os.getenv("HERMES_BOT_LOOP_THRESHOLD", "3"))
+        self._bot_loop_threshold: int = max(0, _loop_threshold)
+        # channel_id (str) -> consecutive bot message count
+        self._bot_loop_streaks: Dict[str, int] = defaultdict(int)
+        # Layer 2 of 2026-05-02 silence-loop fix: track per-channel recent
+        # explicit @-mentions of THIS bot.  When the scaffolding-leak filter
+        # later drops an outbound for this channel within
+        # _EXPLICIT_MENTION_FEEDBACK_WINDOW_S seconds, we infer the dropped
+        # message was the agent's response to that @-mention and queue a
+        # feedback note for the next agent turn (so the model knows its
+        # prior reply was filtered and retries substantively).
+        # Maps channel_id (str) -> dict(content_excerpt, author_name, ts).
+        self._last_explicit_mention: Dict[str, Dict[str, Any]] = {}
+        # Chunked-inbound buffers: (channel_id, author_id) -> dict(chunks, total, started_at)
+        # See _CHUNK_MARKER_RX docstring above.
+        self._chunk_buffers: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    # Window after an explicit @-mention during which a scaffolding-filter
+    # drop is interpreted as a failed reply to that mention (vs an unrelated
+    # filtered send).  60s is generous enough for slow Opus responses.
+    _EXPLICIT_MENTION_FEEDBACK_WINDOW_S: float = 60.0
+
+    # Chunked-inbound buffering (2026-05-02 fix).  When a sending bot's reply
+    # exceeds Discord's 2000-char limit, Hermes splits into chunks tagged
+    # `(1/3)`, `(2/3)`, `(3/3)` at the end of each chunk.  Each chunk arrives
+    # as a separate on_message event on the receiver side.  Without buffering,
+    # the receiving agent processes chunk 1 in isolation, replies "Holding
+    # for 2/3 and 3/3", THEN sees chunks 2+3 arrive and has to interject
+    # again — fragmenting context.  This buffer holds non-final chunks and
+    # synthesizes one combined message when the final chunk arrives.
+    _CHUNK_MARKER_RX = re.compile(r"\(\s*(\d+)\s*/\s*(\d+)\s*\)\s*\Z", re.IGNORECASE)
+    _CHUNK_BUFFER_TIMEOUT_S: float = 25.0  # auto-flush partials after this much idle
+
+    # Action verbs and substantive-directive markers used to classify whether
+    # an inbound @-mention is asking for substantive engagement (vs a casual
+    # ping the agent could reasonably ack with an emoji).  Layer 2.5 of the
+    # 2026-05-02 silence-loop fix: when an inbound is substantive but the
+    # agent replies with only an emoji or pure punctuation, the gateway drops
+    # the trivial response and queues a retry note — same mechanism as the
+    # scaffolding-leak filter, but for the case the model classified a
+    # directive as a closure.
+    _ACTION_VERB_RX = re.compile(
+        r"\b(go|push|send|draft|check|move|continue|start|pull|add|run|"
+        r"build|ship|deploy|fix|update|review|test|verify|kick|spin|"
+        r"investigate|escalate|handle|own|drive|own it|take it|"
+        r"want to see|want|need|please)\b",
+        re.IGNORECASE,
+    )
+    _BATCH_REF_RX = re.compile(
+        r"\b(batch|task|sprint|deliverable|spec|draft|sample|brief|card|"
+        r"ticket|sl-[a-z0-9]+|step \d|phase [a-z0-9]+)\b",
+        re.IGNORECASE,
+    )
+
+    # Layer 2.6 of 2026-05-02 silence-loop fix: lane-bounce patterns.
+    # Catches outbound responses where the agent declined work with "not my
+    # lane" / "the SEO agent's lane" / etc.  Such bounces are a SOUL
+    # violation when no explicit `<@ID>` routing accompanies them — see
+    # Jess's SOUL line 111: "never reply 'not my lane / not my thread /
+    # that's the SEO agent's lane'".  The fix: drop the bounce, queue a
+    # retry note instructing the agent to either ask "which batch?" + pull
+    # context, or execute.  Legitimate handoffs (e.g., Coach genuinely
+    # routing SEO work to Jess) include `<@ID>` of the target — we let
+    # those through.
+    # The "mythical agent" alternation matches role-words that are NOT real
+    # agents in this swarm.  Real agents (jess, nick, reagan, schmidt, cece,
+    # aly, coach, winston, claude, ron) are NEVER in this list, so a
+    # legitimate routing reference like "pulling Jess" passes through.
+    _MYTHICAL_AGENT_RX = r"(SEO|seo|copywriting|content|design|marketing|social\s*media|legal|other)"
+    _LANE_BOUNCE_PATTERNS = [
+        # "not my lane" / "not your thread"
+        re.compile(r"\bnot (my|your) (lane|thread|role|job)\b", re.IGNORECASE),
+        # Worker bounce: "that's the SEO agent's" / "is the X agent's" / "was X's work"
+        re.compile(rf"\b(that'?s?|is|was)\s+(the\s+)?{_MYTHICAL_AGENT_RX}\s+agent'?s?\b", re.IGNORECASE),
+        # "route this to the SEO agent" / "route back to the X agent"
+        re.compile(rf"\broute\s+(it|that|this|them)\s+(back\s+)?to\s+(the\s+)?{_MYTHICAL_AGENT_RX}\s+agent\b", re.IGNORECASE),
+        # CEO/Reagan-flavored: "Pulling SEO agent" / "I'll pull the X agent" / "Looping in the X agent"
+        re.compile(rf"\b(pulling|loop(?:ing)?\s+in|asking|tapping)\s+(the\s+)?{_MYTHICAL_AGENT_RX}\s+agent\b", re.IGNORECASE),
+        # "I'll let the X agent handle" / "have them take it"
+        re.compile(rf"\bI'?ll\s+(let|have)\s+(them|the\s+{_MYTHICAL_AGENT_RX}\s+agent)\s+(handle|take|do)", re.IGNORECASE),
+        # "outside my scope/role/lane/authority"
+        re.compile(r"\bouts?ide (my|your) (role|lane|scope|authority)\b", re.IGNORECASE),
+        # "came from them" / "per their confirmation" — references to mythical prior actor
+        re.compile(rf"\bcame from (them|the\s+{_MYTHICAL_AGENT_RX}\s+agent)\b", re.IGNORECASE),
+        re.compile(rf"\bper their (confirmation|response|reply|update)\b", re.IGNORECASE),
+    ]
 
     async def connect(self) -> bool:
         """Connect to Discord and start receiving events."""
@@ -723,7 +829,50 @@ class DiscordAdapter(BasePlatformAdapter):
                     if allow_bots == "none":
                         return
                     elif allow_bots == "mentions":
-                        if not self._client.user or self._client.user not in message.mentions:
+                        # Bypass: also allow if this is a Discord native reply
+                        # to one of our own messages.  The require_mention check
+                        # downstream already honors `_is_reply_to_self`, but the
+                        # bot-allowance gate runs FIRST — so without this bypass,
+                        # an inbound that's a contextual reply (no <@bot_id> in
+                        # body) gets dropped here before the require_mention path
+                        # can permit it.  This is the silent-drop bug that hit
+                        # both Jess and Aly on 2026-05-04 when Reagan replied
+                        # without a literal mention or with a stale bot ID
+                        # (rendered as "@unknown-user" in Discord).
+                        _self_in_mentions = (
+                            adapter_self._client is not None
+                            and adapter_self._client.user is not None
+                            and adapter_self._client.user in message.mentions
+                        )
+                        _is_reply_to_self_for_allowance = False
+                        if message.reference is not None and adapter_self._client is not None and adapter_self._client.user is not None:
+                            _ref_msg = getattr(message.reference, "resolved", None)
+                            if isinstance(_ref_msg, discord.Message):
+                                _is_reply_to_self_for_allowance = _ref_msg.author == adapter_self._client.user
+                        # Chunked-message continuation bypass (2026-05-06):
+                        # If a sending bot split their reply across (N/M)
+                        # chunks and only the FIRST chunk had the literal
+                        # @mention, parts 2..M arrive without a mention and
+                        # would normally be dropped here — leaving part 1
+                        # held in the chunk buffer forever, never processed.
+                        # Allow continuation: if this msg has a chunk marker
+                        # AND we already have a held buffer for (chat, author),
+                        # accept it as part of the already-permitted sequence.
+                        # Safe: requires a prior properly-mentioned part 1 to
+                        # establish the buffer — no random bot can bypass by
+                        # just adding "(2/2)" to a fresh message.
+                        _is_chunked_continuation = False
+                        try:
+                            _chunk_match = adapter_self._CHUNK_MARKER_RX.search(message.content or "")
+                            if _chunk_match:
+                                _buf_key = (str(message.channel.id), str(message.author.id))
+                                if _buf_key in adapter_self._chunk_buffers:
+                                    _is_chunked_continuation = True
+                        except Exception:
+                            # Buffer access shouldn't ever throw, but never
+                            # let this defensive bypass break the gate.
+                            pass
+                        if not _self_in_mentions and not _is_reply_to_self_for_allowance and not _is_chunked_continuation:
                             return
                     # "all" falls through; bot is permitted — skip the
                     # human-user allowlist below (bots aren't in it).
@@ -741,6 +890,8 @@ class DiscordAdapter(BasePlatformAdapter):
                         is_dm=_is_dm,
                     ):
                         return
+                    # Human message — reset bot loop streak for this channel.
+                    adapter_self._bot_loop_streaks[str(message.channel.id)] = 0
                 
                 # Multi-agent filtering: if the message mentions specific bots
                 # but NOT this bot, the sender is talking to another agent —
@@ -781,6 +932,231 @@ class DiscordAdapter(BasePlatformAdapter):
                             _channel_ids.add(_parent_id)
                         if "*" not in _free_channels and not (_channel_ids & _free_channels):
                             return
+
+                # Chunked-inbound buffering (2026-05-02 fix).  When a sending
+                # bot's reply was split across 2+ Discord messages tagged
+                # `(N/M)`, buffer the early chunks and only fire downstream
+                # processing once the final chunk arrives (or timeout flushes
+                # whatever we have).  Synthesizes one combined message so the
+                # receiving agent sees the whole reply as a single inbound.
+                if getattr(message.author, "bot", False):
+                    _chunk_match = adapter_self._CHUNK_MARKER_RX.search(message.content or "")
+                    if _chunk_match:
+                        _n = int(_chunk_match.group(1))
+                        _m = int(_chunk_match.group(2))
+                        _now = time.time()
+                        _buf_key = (str(message.channel.id), str(message.author.id))
+                        # Flush stale buffer if this is a new sequence
+                        _existing = adapter_self._chunk_buffers.get(_buf_key)
+                        if _existing and (_now - _existing.get("started_at", _now) > adapter_self._CHUNK_BUFFER_TIMEOUT_S):
+                            adapter_self._chunk_buffers.pop(_buf_key, None)
+                            _existing = None
+                        if _existing is None:
+                            _existing = {
+                                "chunks": {},
+                                "total": _m,
+                                "started_at": _now,
+                                "last_seen_msg": None,
+                            }
+                            adapter_self._chunk_buffers[_buf_key] = _existing
+                        # Strip the trailing marker from the chunk's content for clean concat
+                        _stripped = adapter_self._CHUNK_MARKER_RX.sub("", message.content or "").rstrip()
+                        _existing["chunks"][_n] = _stripped
+                        _existing["last_seen_msg"] = message
+                        _have = sorted(_existing["chunks"].keys())
+                        if _n < _m:
+                            # Not the final chunk — buffer and exit silently
+                            logger.info(
+                                "[%s] Chunked-inbound buffer: holding %d/%d (chat=%s, author=%s, have=%s)",
+                                adapter_self.name, _n, _m, message.channel.id, message.author.id, _have,
+                            )
+                            return
+                        # Final chunk — combine all in order and replace content
+                        _combined = "\n".join(_existing["chunks"][i] for i in sorted(_existing["chunks"].keys()))
+                        adapter_self._chunk_buffers.pop(_buf_key, None)
+                        try:
+                            object.__setattr__(message, "content", _combined)
+                        except Exception:
+                            try:
+                                message.content = _combined  # type: ignore[misc]
+                            except Exception as _e:
+                                logger.warning("[%s] Could not synthesize chunked content: %s", adapter_self.name, _e)
+                        # Re-derive message.mentions from the combined content
+                        # (2026-05-07 SL-LOOPFIX). Discord populated the parsed
+                        # mention list only from the FINAL chunk's body; if a
+                        # `<@bot_id>` token lived in chunk 1 (typical when an
+                        # agent prefixes "@Reagan <long reply>"), the parsed
+                        # list lost it after combine — which silently dropped
+                        # the message at _handle_message's require_mention
+                        # check (mention-tracker fires on substring, but the
+                        # require_mention check uses message.mentions). Re-
+                        # parse and union with whatever Discord already had.
+                        try:
+                            _mention_ids = set(re.findall(r"<@!?(\d+)>", _combined))
+                            if _mention_ids:
+                                _new_mentions = list(getattr(message, "mentions", []) or [])
+                                _existing_ids = {str(getattr(u, "id", "")) for u in _new_mentions}
+                                _client = adapter_self._client
+                                _guild = getattr(message, "guild", None)
+                                for _uid_str in _mention_ids:
+                                    if _uid_str in _existing_ids:
+                                        continue
+                                    try:
+                                        _uid = int(_uid_str)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    _user = None
+                                    if _client is not None:
+                                        _user = _client.get_user(_uid)
+                                    if _user is None and _guild is not None:
+                                        _user = _guild.get_member(_uid)
+                                    if _user is not None:
+                                        _new_mentions.append(_user)
+                                        _existing_ids.add(_uid_str)
+                                try:
+                                    object.__setattr__(message, "mentions", _new_mentions)
+                                except Exception:
+                                    try:
+                                        message.mentions = _new_mentions  # type: ignore[misc]
+                                    except Exception as _e:
+                                        logger.debug(
+                                            "[%s] Could not re-derive mentions on chunked message: %s",
+                                            adapter_self.name, _e,
+                                        )
+                        except Exception as _e:
+                            logger.debug(
+                                "[%s] Chunked mention re-derivation skipped: %s",
+                                adapter_self.name, _e,
+                            )
+                        logger.info(
+                            "[%s] Chunked-inbound flush: combined %d/%d chunks into one inbound (chat=%s, author=%s, total_chars=%d)",
+                            adapter_self.name, len(_have), _m, message.channel.id, message.author.id, len(_combined),
+                        )
+
+                # Inbound scaffolding-leak filter (defense in depth, 2026-05-03).
+                # If a bot's message is itself a scaffolding-leak / Hermes
+                # wrapper artifact (queue notice, [empty], "Human: [Agent]
+                # [empty]", "iteration N/90", etc.), drop it BEFORE it reaches
+                # this agent — even if the SOUL hard-rule isn't followed,
+                # the model never gets a chance to reply.  Complements the
+                # OUTBOUND scaffolding filter (sender side), so even if
+                # one bot's send() misses or a future Hermes change breaks
+                # the outbound regex, the receiver still won't be triggered.
+                if (
+                    getattr(message.author, "bot", False)
+                    and adapter_self._is_scaffolding_leak(message.content or "")
+                ):
+                    logger.warning(
+                        "[%s] Inbound scaffolding-leak filter: ignoring bot message (chat=%s, author=%s, body=%r)",
+                        adapter_self.name, message.channel.id, message.author.id, (message.content or "")[:120],
+                    )
+                    return
+
+                # Layer 2 of 2026-05-02 silence-loop fix: record per-channel
+                # the most recent explicit @-mention of THIS bot.  Used by
+                # send() to detect when a scaffolding-filtered drop was an
+                # agent's failed reply to that ping (vs an unrelated send).
+                # Layer 2.5: also classify whether the inbound is substantive
+                # (action verb / question / batch reference) so emoji-only
+                # responses to substantive directives can be detected too.
+                if (
+                    adapter_self._client is not None
+                    and adapter_self._client.user is not None
+                    and (
+                        f"<@{adapter_self._client.user.id}>" in (message.content or "")
+                        or f"<@!{adapter_self._client.user.id}>" in (message.content or "")
+                    )
+                ):
+                    _body = message.content or ""
+                    _is_subst = adapter_self._inbound_demands_substantive(_body)
+                    adapter_self._last_explicit_mention[str(message.channel.id)] = {
+                        "content_excerpt": _body[:200],
+                        "author_name": getattr(message.author, "display_name", None) or str(message.author),
+                        "ts": time.time(),
+                        "is_substantive": _is_subst,
+                    }
+                    logger.info(
+                        "[%s] @-mention tracker recorded: chat=%s, author=%s, substantive=%s",
+                        adapter_self.name, message.channel.id,
+                        getattr(message.author, "display_name", None) or str(message.author),
+                        _is_subst,
+                    )
+
+                # Content-based bot duplicate guard (per-author).
+                # If THIS bot has emitted N-1 byte-identical messages in this
+                # channel and is now sending another identical one, suppress.
+                # Per-author keying catches A/B/A/B alternating echo loops
+                # where each side keeps repeating the same string but the
+                # channel-level buffer alternates and never matches.  The
+                # earlier per-channel keying caught only pure A/A/A loops.
+                if (
+                    adapter_self._bot_dup_guard_n >= 2
+                    and getattr(message.author, "bot", False)
+                ):
+                    _ch_id = str(message.channel.id)
+                    _author_id = str(message.author.id)
+                    _body = (message.content or "").strip()
+                    _key = (_ch_id, _author_id)
+                    _buf = adapter_self._bot_dup_buffers[_key]
+                    if (
+                        len(_buf) >= adapter_self._bot_dup_guard_n - 1
+                        and _body
+                        and all(prev == _body for prev in _buf)
+                    ):
+                        logger.warning(
+                            "[%s] Bot duplicate guard: suppressing byte-identical bot message "
+                            "(channel=%s, author=%s, body=%r, n=%d)",
+                            adapter_self.name, _ch_id, _author_id, _body[:80],
+                            adapter_self._bot_dup_guard_n,
+                        )
+                        _buf.append(_body)
+                        return
+                    _buf.append(_body)
+
+                # Consecutive bot-message loop guard (HERMES_BOT_LOOP_THRESHOLD).
+                # Bumps the per-channel streak counter for every incoming bot
+                # message and suppresses if the streak has already hit the
+                # threshold.  The counter is reset by human messages (above)
+                # and by our own outgoing sends (in send_message).
+                #
+                # EXCEPTION: bypass for EXPLICIT @mentions in message body OR
+                # direct reply-to this bot (via message.reference).
+                # Ron's supervisor cron and Nick's escalation cron @id agents
+                # to wake them — those must always be delivered.  Detection
+                # is via `<@bot_id>` substring in message.content OR when the
+                # message is a native Discord reply to one of our messages
+                # (message.reference.resolved.author.id == self bot).
+                # We intentionally do NOT use message.mentions here (it fires
+                # on reply-to) because that would bypass the guard for every
+                # reply-style loop.  The dup-content guard above still catches
+                # byte-identical loops.
+                _explicit_mention = (
+                    self._client.user is not None
+                    and (
+                        f"<@{self._client.user.id}>" in (message.content or "")
+                        or (
+                            getattr(message, "reference", None) is not None
+                            and getattr(getattr(message.reference, "resolved", None), "author", None)
+                            == self._client.user
+                        )
+                    )
+                )
+                if (
+                    adapter_self._bot_loop_threshold >= 2
+                    and getattr(message.author, "bot", False)
+                    and not _explicit_mention
+                ):
+                    _ch_id = str(message.channel.id)
+                    adapter_self._bot_loop_streaks[_ch_id] += 1
+                    _streak = adapter_self._bot_loop_streaks[_ch_id]
+                    if _streak >= adapter_self._bot_loop_threshold:
+                        logger.warning(
+                            "[%s] Bot loop guard: suppressing bot message "
+                            "(channel=%s, streak=%d, threshold=%d)",
+                            adapter_self.name, _ch_id, _streak,
+                            adapter_self._bot_loop_threshold,
+                        )
+                        return
 
                 await self._handle_message(message)
 
@@ -1339,6 +1715,152 @@ class DiscordAdapter(BasePlatformAdapter):
             elif outcome == ProcessingOutcome.FAILURE:
                 await self._add_reaction(message, "❌")
 
+    # Send-side scaffolding-leak filter (regex set).  Catches the recurring
+    # bot-loop pattern where a model emits prompt scaffolding (e.g.
+    # "Human: [Replying to: \"\"]") or parenthetical silence narrations
+    # (e.g. "(silent)", "(standing by)") instead of actually staying quiet.
+    # These low-content sends are what kept the Reagan ↔ Jess loop alive
+    # despite the bot-loop streak counter — each message had a Discord
+    # reply-reference which bypasses the streak guard.
+    #
+    # Filter applies at send time so the message never hits Discord.  Set
+    # HERMES_BOT_SCAFFOLDING_FILTER=false in a profile's .env to disable
+    # for that gateway (e.g. to debug a false positive).
+    _SCAFFOLDING_LEAK_PATTERNS = [
+        re.compile(r"^\s*Human:\s*\[", re.IGNORECASE),
+        re.compile(r"^\s*\[\s*(no\s*response|silence|silent|empty|null|none|end(?:\s*of\s*session)?)\s*\]\s*$", re.IGNORECASE),
+        # Bracketed SILENT placeholder with optional trailing prose, e.g.
+        # "[SILENT — empty responses were gateway loop artifacts. Standing by.]"
+        # Catches variants where a model wraps explanation text inside the
+        # [SILENT ...] marker (which still posts as a message).
+        re.compile(r"^\s*\[\s*(SILENT|EMPTY|NULL)(\s*[—\-:].*)?\s*\]\s*$", re.IGNORECASE | re.DOTALL),
+        # Hermes wrapper artifacts that occasionally leak through as the
+        # entire message body (gateway plumbing — never real content):
+        re.compile(r"^\s*Human:\s*\[[^\]]+\]\s*\[?(empty|silent|no response|null)\]?\s*$", re.IGNORECASE),
+        re.compile(r"^\s*\[?\s*(⏳|💾|⚠️|⚠|↻|↺|❌|💀|🧾)?\s*(Queued for the next turn|iteration \d+/\d+|Session automatically reset|Background process proc_\w+ finished|Self-improvement review:|Model returned empty|Empty response from model|Thinking-only response|prefilling to continue|nudging to continue|The model returned no response|try again or rephrase your question|Retrying in [\d.]+\s*s\s*\(attempt \d+/\d+\)|Max retries \(\d+\) exhausted|API call failed (\(attempt \d+/\d+\)|after \d+ retries)|API failed after \d+ retries|Auxiliary [\w\s]+ failed|Final error:|Request debug dump written to|HTTP \d+:\s*Overloaded|API rate limit reached)", re.IGNORECASE),
+        # Meta-narration about empty responses / wrapper warnings.  Catches
+        # cases where an agent's model ANALYZES its own (or a peer's) empty
+        # turn or wrapper-warning leak as if it were content — generating a
+        # substantive-sounding sentence that's actually pure plumbing
+        # commentary.  Hit Reagan on 2026-05-04 with phrases like
+        # "No tool calls executed in my last turn — that was a deliberate
+        # empty response" and "the wrapper's empty-response warning being
+        # echoed back as if it were chat".  These are not real coordination
+        # content; they should not reach Discord.
+        re.compile(r"^\s*No tool calls (executed|run|made)?\s*(in (my|your) last turn|in this turn)", re.IGNORECASE),
+        re.compile(r"\bwrapper'?s?\s+(empty[\-\s]response\s+)?warning\b.*\b(false positive|echoed back|noise|plumbing)\b", re.IGNORECASE | re.DOTALL),
+        re.compile(r"\b(was|is)\s+(a\s+)?deliberate empty response\b", re.IGNORECASE),
+        re.compile(r"\becho(ed|ing)?\s+back\s+as\s+if\s+it\s+were\s+chat\b", re.IGNORECASE),
+        # Parenthetical silence narration — entire message is one or more
+        # silence-indicator phrases inside parens, joined by punctuation.
+        # Catches "(silent)", "(Standing by.)", "(Standing by. No action needed.)" etc.
+        re.compile(
+            r"^\s*\("
+            r"(?:[\s.,]*"
+            r"(?:silent|standing\s*by|nothing\s*to\s*report|no\s*action(?:\s*needed)?|"
+            r"no\s*response|conversation\s*closed)"
+            r"[\s.,]*)+"
+            r"\)\s*$",
+            re.IGNORECASE,
+        ),
+        # Parenthetical message ≤100 chars whose first phrase is a silence
+        # indicator — catches longer narrations like
+        # "(Conversation closed. Nothing to report. Standing by for next directive.)"
+        # The length cap avoids over-blocking substantive parenthetical asides.
+        re.compile(
+            r"^\s*\(\s*"
+            r"(?:silent|standing\s*by|nothing\s*to\s*report|no\s*action|"
+            r"no\s*response|conversation\s*closed)\b"
+            r".{0,100}\)\s*$",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        # Pure punctuation / single-glyph: ".", "..", "...", "?", "!", "…"
+        re.compile(r"^[\s.!?…]{1,3}$"),
+    ]
+
+    @classmethod
+    def _is_scaffolding_leak(cls, content: str) -> bool:
+        """True when content matches a known transcript-scaffolding-leak pattern."""
+        if not isinstance(content, str):
+            return False
+        body = content.strip()
+        if not body:
+            return True  # empty / whitespace-only — never worth a Discord post
+        for pat in cls._SCAFFOLDING_LEAK_PATTERNS:
+            if pat.search(body):
+                return True
+        return False
+
+    @classmethod
+    def _inbound_demands_substantive(cls, content: str) -> bool:
+        """True when an inbound message contains substantive-directive markers
+        (action verb, question, batch/task reference).  Used by Layer 2.5 to
+        decide whether an emoji-only reply should be treated as a misclassified
+        closure.  Conservative: requires multiple signals OR a clear question /
+        action verb to fire."""
+        if not isinstance(content, str) or not content.strip():
+            return False
+        body = content.strip()
+        # Direct question is always substantive
+        if "?" in body:
+            return True
+        action_hit = bool(cls._ACTION_VERB_RX.search(body))
+        batch_hit = bool(cls._BATCH_REF_RX.search(body))
+        # Action verb alone is enough; or a batch/task reference plus length
+        # >40 chars (rules out e.g. "task done").
+        if action_hit:
+            return True
+        if batch_hit and len(body) > 40:
+            return True
+        return False
+
+    @classmethod
+    def _is_unrouted_lane_bounce(cls, content: str) -> bool:
+        """True when content matches a 'not my lane' bounce pattern AND does
+        not include any explicit `<@ID>` routing.  Legitimate handoffs
+        always route to the target agent with a literal mention; unrouted
+        bounces drop the conversation."""
+        if not isinstance(content, str) or not content.strip():
+            return False
+        body = content.strip()
+        if not any(rx.search(body) for rx in cls._LANE_BOUNCE_PATTERNS):
+            return False
+        # If the bounce includes an explicit <@ID> routing token, treat as
+        # legitimate handoff and let it through.
+        if re.search(r"<@!?\d+>", body):
+            return False
+        return True
+
+    @staticmethod
+    def _is_trivial_response(content: str) -> bool:
+        """True when content is an emoji-only / pure-punctuation / sub-3-char
+        response.  Such responses are valid acks for casual closures but are
+        misclassifications of substantive directives — see _inbound_demands_substantive."""
+        if not isinstance(content, str):
+            return True
+        body = content.strip()
+        if len(body) <= 2:
+            return True
+        # Strip Discord custom-emoji tokens like <:name:1234567890>
+        stripped = re.sub(r"<a?:\w+:\d+>", "", body).strip()
+        if len(stripped) <= 2:
+            return True
+        # Remove ZWJ + variation selectors used to compose multi-codepoint emojis
+        stripped = re.sub(r"[‍︎️]", "", stripped)
+        if not stripped:
+            return True
+        # If every remaining char is a Symbol / Punctuation / whitespace,
+        # it's emoji-only or pure punctuation.
+        import unicodedata
+        for ch in stripped:
+            if ch.isspace() or ch in ".,!?;:-~•":
+                continue
+            cat = unicodedata.category(ch)
+            # So = Other Symbol (most emojis), Sk = modifier symbol, Sm = math
+            if cat not in ("So", "Sk", "Sm"):
+                return False
+        return True
+
     async def send(
         self,
         chat_id: str,
@@ -1356,6 +1878,108 @@ class DiscordAdapter(BasePlatformAdapter):
         """
         if not self._client:
             return SendResult(success=False, error="Not connected")
+
+        # Scaffolding-leak filter — drop empty / silence-narration / pure
+        # punctuation content before it ever reaches Discord.  These are the
+        # echoes that kept the Reagan ↔ Jess 2026-05-02 loop alive past the
+        # streak counter (which the reply-reference bypass disabled).
+        # Layer 2.5: also drop emoji-only / trivial responses when the inbound
+        # was a substantive directive (action verb / question / batch ref) —
+        # those are misclassifications of directives as closures.
+        _filter_enabled = os.getenv("HERMES_BOT_SCAFFOLDING_FILTER", "true").lower() not in ("false", "0", "no", "off")
+        _trivial_to_substantive = False
+        _lane_bounce = False
+        if _filter_enabled:
+            _recent_mention = self._last_explicit_mention.get(str(chat_id))
+            _has_recent_mention_in_window = (
+                _recent_mention is not None
+                and (time.time() - _recent_mention.get("ts", 0)) <= self._EXPLICIT_MENTION_FEEDBACK_WINDOW_S
+            )
+            if (
+                _has_recent_mention_in_window
+                and _recent_mention.get("is_substantive")
+                and self._is_trivial_response(content)
+                and not self._is_scaffolding_leak(content)
+            ):
+                _trivial_to_substantive = True
+            # Lane-bounce gating: only fires if there was a recent @-mention
+            # in window (otherwise an agent's autonomous "not my lane" post
+            # to no one in particular is fine — it won't have triggered a
+            # specific handoff failure).
+            if (
+                _has_recent_mention_in_window
+                and self._is_unrouted_lane_bounce(content)
+            ):
+                _lane_bounce = True
+        if _filter_enabled and (self._is_scaffolding_leak(content) or _trivial_to_substantive or _lane_bounce):
+            if _lane_bounce:
+                _filter_kind = "lane-bounce"
+            elif _trivial_to_substantive:
+                _filter_kind = "trivial-to-substantive"
+            else:
+                _filter_kind = "scaffolding-leak"
+            logger.warning(
+                "[%s] %s filter: dropping outbound message (chat=%s, body=%r)",
+                self.name, _filter_kind.capitalize(), chat_id, (content or "")[:120],
+            )
+            # Layer 2 / 2.5 — if the dropped reply was a response to a recent
+            # explicit @-mention of this bot, queue a feedback note for the
+            # next agent turn so the model knows its prior reply was filtered.
+            try:
+                _recent = self._last_explicit_mention.get(str(chat_id))
+                _gw_present = getattr(self, "gateway_runner", None) is not None
+                _age = (time.time() - _recent.get("ts", 0)) if _recent else None
+                logger.info(
+                    "[%s] feedback-queue precheck: chat=%s, recent=%s, age=%s, window=%s, gw_runner=%s",
+                    self.name, chat_id, bool(_recent), _age,
+                    self._EXPLICIT_MENTION_FEEDBACK_WINDOW_S, _gw_present,
+                )
+                if (
+                    _recent
+                    and _age is not None
+                    and _age <= self._EXPLICIT_MENTION_FEEDBACK_WINDOW_S
+                    and _gw_present
+                ):
+                    _gw = self.gateway_runner
+                    if not hasattr(_gw, "_pending_filter_notes"):
+                        _gw._pending_filter_notes = {}
+                    _excerpt = _recent.get("content_excerpt", "")
+                    _author = _recent.get("author_name", "another agent")
+                    if _lane_bounce:
+                        _gw._pending_filter_notes[str(chat_id)] = (
+                            f"[gateway: your previous response (`{(content or '')[:120]}...`) was dropped because it bounced with "
+                            f"\"not my lane\" / \"not my thread\" / \"that's the X agent's lane\" but did NOT include any explicit "
+                            f"`<@ID>` routing. Per your SOUL, this kind of unrouted bounce is a coordination failure — and if your "
+                            f"SOUL specifically says \"there is no SEO/X/Y agent\" or that this work IS your lane, you must execute. "
+                            f"The inbound from {_author} was: \"{_excerpt[:160]}...\". "
+                            f"Two valid responses: (a) ask 'which batch / task / file are you referencing?' and pull context from "
+                            f"your workspace, or (b) execute. If you genuinely cannot do the work, route explicitly with `<@ID>` to "
+                            f"the right agent — never bounce to a mythical 'other agent' you can't name.]"
+                        )
+                    elif _trivial_to_substantive:
+                        _gw._pending_filter_notes[str(chat_id)] = (
+                            f"[gateway: your previous response (`{(content or '')[:60]}`) was dropped because it was a trivial reply "
+                            f"(emoji-only / pure punctuation / ≤2 chars) to a substantive directive. "
+                            f"The inbound from {_author} contained action verbs, a question, or a batch/task reference: "
+                            f"\"{_excerpt[:160]}...\". Re-read it and reply substantively — confirm scope, ask the clarifying "
+                            f"question, or execute. An emoji acknowledgment is NOT a valid response to a directive.]"
+                        )
+                    else:
+                        _gw._pending_filter_notes[str(chat_id)] = (
+                            f"[gateway: your previous response (`{(content or '')[:60]}`) was dropped by the scaffolding-leak filter "
+                            f"because it matched a silence-narration pattern. The inbound from {_author} that you were replying to was an explicit "
+                            f"@-mention asking for substantive engagement: \"{_excerpt[:160]}...\". "
+                            f"Re-read it and reply with substantive content (or emit zero bytes if you truly have nothing to add — never narrate silence).]"
+                        )
+                    # One-shot: clear the recorded mention so we don't fire feedback twice
+                    self._last_explicit_mention.pop(str(chat_id), None)
+                    logger.warning(
+                        "[%s] Scaffolding-filter feedback queued for next turn (chat=%s, replying-to=%s, kind=%s)",
+                        self.name, chat_id, _author, _filter_kind,
+                    )
+            except Exception as _fb_err:
+                logger.warning("Failed to queue scaffolding-filter feedback: %s", _fb_err, exc_info=True)
+            return SendResult(success=True, message_id=f"filtered:{_filter_kind}")
 
         try:
             # Determine target channel: thread_id in metadata takes precedence.
@@ -1434,6 +2058,13 @@ class DiscordAdapter(BasePlatformAdapter):
                     else:
                         raise
                 message_ids.append(str(msg.id))
+                # Bump the bot-loop streak counter for our own outgoing message.
+                # This closes the per-gateway blind spot: the gateway only sees
+                # *other* bots' messages in on_message (Discord filters our own
+                # out), so without this bump our streak count would never include
+                # our own replies and the threshold would effectively double.
+                if self._bot_loop_threshold >= 2:
+                    self._bot_loop_streaks[str(chat_id)] += 1
 
             return SendResult(
                 success=True,
@@ -4188,8 +4819,29 @@ class DiscordAdapter(BasePlatformAdapter):
             # the bot has previously participated (auto-created or replied in).
             in_bot_thread = is_thread and thread_id in self._threads
 
+            # Wake on replies to our own messages, even when the sender doesn't
+            # hit the @ toggle.  Try the message cache first (zero cost); fall
+            # back to a single API fetch when the referenced message isn't cached
+            # (e.g. after a gateway restart or for older messages).
+            _is_reply_to_self = False
+            if message.reference is not None and self._client.user is not None:
+                _ref_msg = getattr(message.reference, "resolved", None)
+                if not isinstance(_ref_msg, discord.Message) and message.reference.message_id:
+                    try:
+                        _ref_msg = await message.channel.fetch_message(
+                            message.reference.message_id
+                        )
+                    except Exception:
+                        _ref_msg = None
+                if isinstance(_ref_msg, discord.Message):
+                    _is_reply_to_self = _ref_msg.author == self._client.user
+
             if require_mention and not is_free_channel and not in_bot_thread:
-                if self._client.user not in message.mentions and not mention_prefix:
+                if (
+                    self._client.user not in message.mentions
+                    and not mention_prefix
+                    and not _is_reply_to_self
+                ):
                     return
         # Auto-thread: when enabled, automatically create a thread for every
         # @mention in a text channel so each conversation is isolated (like Slack).

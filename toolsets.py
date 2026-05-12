@@ -91,7 +91,7 @@ TOOLSETS = {
     
     "vision": {
         "description": "Image analysis and vision tools",
-        "tools": ["vision_analyze"],
+        "tools": ["vision_analyze", "pdf_to_png"],
         "includes": []
     },
 

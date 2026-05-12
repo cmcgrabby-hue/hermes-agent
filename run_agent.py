@@ -14161,6 +14161,30 @@ class AIAgent:
                             self._emit_status(f"❌ API failed after {max_retries} retries — {_final_summary}")
                         self._vprint(f"{self.log_prefix}   💀 Final error: {_final_summary}", force=True)
 
+                        # User-facing notice — single clean message that survives
+                        # the gateway's scaffolding-leak filter so the user knows
+                        # the agent is offline (rather than mysteriously silent).
+                        # The other emits above are internal retry-progress noise
+                        # and get filtered. Wording avoids the filter's keyword
+                        # list (no "API failed", "Max retries", "HTTP NNN:
+                        # Overloaded" etc.) so this one line passes through.
+                        if "overload" in _final_summary.lower():
+                            _user_notice = (
+                                "🛑 I can't reach my model right now — provider is "
+                                "temporarily at capacity. Try again in ~60s."
+                            )
+                        elif is_rate_limited:
+                            _user_notice = (
+                                "🛑 I'm rate-limited by the model provider. "
+                                "Give it a minute and ping me again."
+                            )
+                        else:
+                            _user_notice = (
+                                "🛑 I'm offline — couldn't reach my model after "
+                                f"{max_retries} attempts. Ping me again in a bit."
+                            )
+                        self._emit_status(_user_notice)
+
                         # Detect SSE stream-drop pattern (e.g. "Network
                         # connection lost") and surface actionable guidance.
                         # This typically happens when the model generates a
