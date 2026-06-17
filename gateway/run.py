@@ -376,7 +376,17 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
     text = str(message or "").strip()
     if not text:
         return None
-    if _gateway_platform_value(platform) != "telegram":
+
+    platform_value = _gateway_platform_value(platform)
+
+    # Suppress the same noisy lifecycle messages on Discord that we already
+    # suppress on Telegram (compaction notices, retry spam, rate-limit chatter).
+    if platform_value == "discord":
+        if _TELEGRAM_NOISY_STATUS_RE.search(text):
+            return None
+        return text
+
+    if platform_value != "telegram":
         return text
 
     text = _redact_gateway_user_facing_secrets(text)
