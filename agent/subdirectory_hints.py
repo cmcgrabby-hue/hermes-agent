@@ -144,7 +144,10 @@ class SubdirectoryHintTracker:
                 if parent == p:
                     break  # filesystem root
                 p = parent
-        except (OSError, ValueError):
+        except (OSError, ValueError, RuntimeError):
+            # RuntimeError: Path.expanduser() on a "~" token when HOME is
+            # unresolvable (seen in delegation/subprocess contexts without HOME).
+            # A hint-discovery path candidate is best-effort — skip it, never crash.
             pass
 
     def _extract_paths_from_command(self, cmd: str, candidates: Set[Path]):
