@@ -12,6 +12,37 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 
+# --- local patch 2026-06-25: cross-host path remap --------------------------
+# Translate file paths Kade pastes by their MacBook path
+# (/Users/kadelai/Tilos Dropbox/...) onto this iMac's Dropbox CloudStorage mount.
+# Agents run as 'crabbymcgrabby' and CANNOT read /Users/kadelai (Kade's separate
+# login; home is 0700 -> cross-user "Permission denied"); the SAME Tilos Dropbox
+# account is synced under crabbymcgrabby's CloudStorage, so the prefix swap lands
+# on a readable copy of the identical files. Exact-prefix substring replace --
+# the prefix is specific enough that a false positive is impossible. Add more
+# (src, dst) pairs here if other cross-host paths ever need the same treatment.
+_HOST_PATH_REMAPS = (
+    (
+        "/Users/kadelai/Tilos Dropbox",
+        "/Users/crabbymcgrabby/Library/CloudStorage/Dropbox-Tilos",
+    ),
+)
+
+
+def remap_host_path(path):
+    """Rewrite a known cross-host path prefix to this machine's equivalent.
+
+    No-op for non-strings, empty values, and paths without a known prefix.
+    Idempotent: an already-remapped path no longer contains the source prefix.
+    """
+    if not isinstance(path, str) or not path:
+        return path
+    for src, dst in _HOST_PATH_REMAPS:
+        if src in path:
+            path = path.replace(src, dst)
+    return path
+
+
 def validate_within_dir(path: Path, root: Path) -> Optional[str]:
     """Ensure *path* resolves to a location within *root*.
 

@@ -308,6 +308,8 @@ def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path:
     See :func:`_resolve_base_dir` for how the base is chosen. Absolute input
     paths are returned resolved-but-unanchored.
     """
+    from tools.path_security import remap_host_path  # local patch 2026-06-25: MacBook->iMac Dropbox
+    filepath = remap_host_path(filepath)
     p = Path(_expand_tilde(filepath))
     if p.is_absolute():
         return p.resolve()
