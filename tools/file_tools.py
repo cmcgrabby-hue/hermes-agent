@@ -380,8 +380,10 @@ def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | Pu
         return _normalize_without_host_deref(resolved)
 
     # Host paths only — never rewrite Linux paths inside a container/WSL env.
+    from tools.path_security import remap_host_path  # local patch 2026-06-25: MacBook->iMac Dropbox
     from tools.environments.local import _msys_to_windows_path
 
+    filepath = remap_host_path(filepath)
     expanded = _expand_tilde(_msys_to_windows_path(filepath))
     if sys.platform == "win32":
         import ntpath
@@ -390,7 +392,6 @@ def _resolve_path_for_task(filepath: str, task_id: str = "default") -> Path | Pu
             return Path(ntpath.normpath(expanded))
         joined = ntpath.join(str(_resolve_base_dir(task_id, container_paths=False)), expanded)
         return Path(ntpath.normpath(joined))
-
     p = Path(expanded)
     if p.is_absolute():
         return p.resolve()
