@@ -1427,6 +1427,15 @@ class ContextCompressor(ContextEngine):
         # (gateway hygiene, /compress) can surface a visible warning.
         self._last_summary_dropped_count: int = 0
         self._last_summary_fallback_used: bool = False
+        # Secondary-provider compression fallback (config: auxiliary.compression.fallback).
+        # Lazily loaded on the first aux failure; None = disabled (default) → behavior for every
+        # agent without the config key is byte-for-byte unchanged. When set, a retryable primary
+        # failure (401/timeout/etc.) retries the summary on the configured provider (e.g. a
+        # throttled Nous deepseek-flash → Anthropic Haiku) BEFORE the main-model fallback.
+        self._compression_fallback: Optional[dict] = None
+        self._compression_fallback_loaded: bool = False
+        self._compression_fallback_used: bool = False   # at most one fallback attempt per compression
+        self._use_compression_fallback: bool = False     # routes _generate_summary to the fallback provider
         # When summary generation fails we now ABORT compression entirely
         # and return the original messages unchanged instead of dropping
         # the middle window with a static placeholder.  Callers inspect
@@ -2114,6 +2123,33 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = summary[: _FALLBACK_SUMMARY_MAX_CHARS - 42].rstrip() + "\n...[fallback summary truncated]"
         return summary
 
+    def _load_compression_fallback(self) -> Optional[dict]:
+        """Read ``auxiliary.compression.fallback`` once (cached).  Shape (all optional except a
+        provider or model): ``{provider, model, base_url, api_key, api_mode, timeout}``.  Returns
+        None when unset, disabled, or on any load error — i.e. the feature stays strictly opt-in
+        and never raises into the compression path."""
+        if self._compression_fallback_loaded:
+            return self._compression_fallback
+        self._compression_fallback_loaded = True
+        try:
+            from hermes_cli.config import load_config
+            fb = ((load_config().get("auxiliary") or {}).get("compression") or {}).get("fallback")
+            if isinstance(fb, dict) and (fb.get("provider") or fb.get("base_url")):
+                # Require a routable target: the fallback call uses call_llm(task=None), which can
+                # only reach a DISTINCT provider via an explicit provider or base_url. A model-only
+                # config resolves to "auto" and routes back to the (failing) primary — worse than
+                # useless — so refuse it and make the misconfig visible instead of silently no-op'ing.
+                self._compression_fallback = fb
+            elif isinstance(fb, dict) and fb.get("model"):
+                logger.warning(
+                    "auxiliary.compression.fallback has a model (%s) but no provider/base_url — "
+                    "ignoring it (it would resolve back to the primary provider). Set a provider.",
+                    fb.get("model"),
+                )
+        except Exception:
+            self._compression_fallback = None
+        return self._compression_fallback
+
     def _fallback_to_main_for_compression(self, e: Exception, reason: str) -> None:
         """Switch from a separate ``summary_model`` back to the main model.
 
@@ -2139,6 +2175,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self._last_aux_model_failure_error = _err_text
         self._last_aux_model_failure_model = self.summary_model
         self.summary_model = ""  # empty = use main model
+        self._use_compression_fallback = False  # main-model retry must NOT reuse the fallback provider
         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
 
     def _generate_summary(
@@ -2356,29 +2393,43 @@ FOCUS TOPIC: "{focus_topic}"
 This compaction should PRIORITISE preserving all information related to the focus topic above. For content related to "{focus_topic}", include full detail — exact values, file paths, command outputs, error messages, and decisions. For content NOT related to the focus topic, summarise more aggressively (brief one-liners or omit if truly irrelevant). The focus topic sections should receive roughly 60-70% of the summary token budget. Even for the focus topic, NEVER preserve API keys, tokens, passwords, or credentials — use [REDACTED]."""
 
         try:
-            call_kwargs = {
-                "task": "compression",
-                "main_runtime": {
-                    "model": self.model,
-                    "provider": self.provider,
-                    "base_url": self.base_url,
-                    "api_key": self.api_key,
-                    "api_mode": self.api_mode,
-                },
-                "messages": [{"role": "user", "content": prompt}],
-                # NO max_tokens: the output cap must never truncate a summary.
-                # ``summary_budget`` is prompt-level guidance only ("Target ~N
-                # tokens" above). Most OpenAI-compatible wires already omit the
-                # param (see _build_call_kwargs), but the Anthropic Messages
-                # wire and NVIDIA NIM forward it — a hard cap there cut
-                # summaries mid-section (thinking models burn the cap on
-                # reasoning first), producing truncated/thinking-only
-                # summaries and compaction loops. Omitting lets the adapter
-                # fall back to the model's native output ceiling.
-                # timeout resolved from auxiliary.compression.timeout config by call_llm
-            }
-            if self.summary_model:
-                call_kwargs["model"] = self.summary_model
+            if getattr(self, "_use_compression_fallback", False) and self._compression_fallback:
+                # Secondary-provider retry. An EXPLICIT provider makes call_llm bypass the
+                # task="compression" config (per its contract), routing this attempt to the
+                # reliable fallback (e.g. Anthropic Haiku) instead of the throttled primary. We
+                # deliberately omit task= and main_runtime and force extra_body={} so the
+                # primary's task-scoped extra_body (e.g. Nous reasoning_effort:none) can never
+                # leak into a different provider's request.
+                _fb = self._compression_fallback
+                call_kwargs = {
+                    "provider": _fb.get("provider") or "",
+                    "model": _fb.get("model") or self.summary_model or self.model,
+                    "base_url": _fb.get("base_url") or "",
+                    "api_key": _fb.get("api_key") or "",
+                    "api_mode": _fb.get("api_mode") or "",
+                    "messages": [{"role": "user", "content": prompt}],
+                    "timeout": _fb.get("timeout") or 120,
+                    "extra_body": {},
+                }
+            else:
+                call_kwargs = {
+                    "task": "compression",
+                    "main_runtime": {
+                        "model": self.model,
+                        "provider": self.provider,
+                        "base_url": self.base_url,
+                        "api_key": self.api_key,
+                        "api_mode": self.api_mode,
+                    },
+                    "messages": [{"role": "user", "content": prompt}],
+                    # NO max_tokens: the output cap must never truncate a summary.
+                    # ``summary_budget`` is prompt-level guidance only. Thinking
+                    # models can spend a hard cap on reasoning and return a
+                    # truncated or thinking-only summary, causing compaction loops.
+                    # timeout resolved from auxiliary.compression.timeout config by call_llm
+                }
+                if self.summary_model:
+                    call_kwargs["model"] = self.summary_model
             # Compression is atomic: protect the in-flight summary call from a
             # mid-turn gateway interrupt. Without this, an incoming user message
             # aborts the summary and compression falls back to a degraded static
@@ -2432,6 +2483,10 @@ This compaction should PRIORITISE preserving all information related to the focu
             self._previous_summary = summary
             self._clear_compression_failure_cooldown()
             self._summary_model_fallen_back = False
+            # Reset the secondary-provider fallback for the next fresh compression so it always
+            # tries the (cheap) primary first, then the fallback.
+            self._use_compression_fallback = False
+            self._compression_fallback_used = False
             self._last_summary_error = None
             self._last_summary_auth_failure = False
             self._last_summary_network_failure = False
@@ -2521,6 +2576,33 @@ This compaction should PRIORITISE preserving all information related to the focu
                     self.base_url or "default",
                     e,
                 )
+            # Configured secondary-provider fallback (auxiliary.compression.fallback). Tried
+            # BEFORE the main-model fallback because the main model may be unsuitable for
+            # compression (e.g. gpt-5.5 times out on large contexts — the very reason a dedicated
+            # fast aux compressor was configured). Covers the primary provider's auth (401),
+            # timeout, model-not-found, JSON-decode and connection failures. No-op when the config
+            # key is absent (default) → every other agent keeps the exact prior behavior.
+            _fb_cfg = self._load_compression_fallback()
+            if (
+                _fb_cfg
+                and not self._compression_fallback_used
+                and (_is_access_or_quota_error or _is_timeout or _is_model_not_found
+                     or _is_json_decode or _is_streaming_closed)
+            ):
+                self._compression_fallback_used = True
+                self._use_compression_fallback = True
+                logger.warning(
+                    "Compression primary failed (%s) — retrying summary on configured "
+                    "fallback provider %s model %s.",
+                    e, _fb_cfg.get("provider") or "?", _fb_cfg.get("model") or "?",
+                )
+                self._clear_compression_failure_cooldown()  # retry immediately on the fallback
+                return self._generate_summary(
+                    turns_to_summarize,
+                    focus_topic=focus_topic,
+                    memory_context=memory_context,
+                )
+
             if (
                 (_is_model_not_found or _is_timeout or _is_json_decode or _is_streaming_closed)
                 and self.summary_model
@@ -3472,6 +3554,13 @@ This compaction should PRIORITISE preserving all information related to the focu
 
         # Phase 3: Generate structured summary
         summary_focus_topic = focus_topic or self._derive_auto_focus_topic(messages)
+        # Per-compression reset of the secondary-provider fallback state. Resetting HERE — the
+        # single external entry, NOT the recursive _generate_summary — means every fresh
+        # compression tries the cheap primary first then the fallback, and no failed-fallback
+        # state leaks into the next compression (which would otherwise skip the primary and pay
+        # the fallback provider directly, or wrongly skip the fallback during a sustained outage).
+        self._use_compression_fallback = False
+        self._compression_fallback_used = False
         summary = self._generate_summary(
             turns_to_summarize,
             focus_topic=summary_focus_topic,

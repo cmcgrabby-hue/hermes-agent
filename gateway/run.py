@@ -12615,13 +12615,32 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                                         # the pre-compression ones.
                                         _new_count = _msg_count
                                         _new_tokens = _approx_tokens
+                                        # Two very different causes both land here: a
+                                        # transient summary-generation FAILURE (aux provider
+                                        # 401/timeout — the common case) vs a genuinely
+                                        # missing session_db (structural, e.g. NFS-mounted
+                                        # HERMES_HOME). Blaming "no session_db" for what is
+                                        # actually an aux-provider error sends debuggers down
+                                        # the wrong path (cost a full investigation 2026-07-06).
+                                        # Read the hygiene agent's compressor error state to
+                                        # report the real cause.
+                                        _hyg_cc = getattr(_hyg_agent, "context_compressor", None)
+                                        _hyg_summary_err = getattr(_hyg_cc, "_last_summary_error", None)
+                                        _hyg_auth_fail = getattr(_hyg_cc, "_last_summary_auth_failure", False)
+                                        if _hyg_summary_err or _hyg_auth_fail:
+                                            _hyg_cause = (
+                                                "summary generation failed — auxiliary "
+                                                "compression provider error: "
+                                                f"{_hyg_summary_err or 'auth/unavailable'}"
+                                            )
+                                        else:
+                                            _hyg_cause = "no session_db on the hygiene agent"
                                         logger.warning(
                                             "Gateway hygiene compression for session %s "
-                                            "did not rotate or compact in place "
-                                            "(no session_db on the hygiene agent) — "
+                                            "did not rotate or compact in place (%s) — "
                                             "preserving the original transcript instead "
                                             "of overwriting it with the summary (#21301).",
-                                            session_entry.session_id,
+                                            session_entry.session_id, _hyg_cause,
                                         )
 
                                     logger.info(
