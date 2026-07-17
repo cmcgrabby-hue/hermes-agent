@@ -482,6 +482,15 @@ class TestStripThinkBlocks:
     def test_no_blocks_unchanged(self, agent):
         assert agent._strip_think_blocks("hello world") == "hello world"
 
+    def test_structured_output_text_content_is_flattened(self, agent):
+        content = [
+            {"type": "output_text", "text": "<think>hidden</think> visible"},
+            {"type": "input_image", "image_url": "https://example.invalid/image.png"},
+            {"type": "output_text", "text": "second part"},
+        ]
+
+        assert agent._strip_think_blocks(content) == " visible\nsecond part"
+
     def test_single_block_removed(self, agent):
         result = agent._strip_think_blocks("<think>reasoning</think> answer")
         assert "reasoning" not in result
