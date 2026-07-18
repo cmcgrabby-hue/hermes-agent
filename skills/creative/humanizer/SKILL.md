@@ -1,7 +1,7 @@
 ---
 name: humanizer
 description: "Humanize text: strip AI-isms and add real voice."
-version: 2.5.1
+version: 2.8.2-hermes.1
 author: Siqi Chen (@blader, https://github.com/blader/humanizer), ported by Hermes Agent
 license: MIT
 platforms: [linux, macos, windows]
@@ -30,6 +30,11 @@ Load this skill whenever the user asks to:
 
 Also apply this skill to **your own** output when writing user-facing prose such as release notes, PR descriptions, docs, and summaries. Hermes's baseline voice already strips most of these, but a focused pass catches what slips through.
 
+## Kade-specific rules
+
+- **No em dashes in generated prose.** This applies to drafts, email, Discord replies, summaries, status updates, product copy, and notes. Replace them with commas, parentheses, periods, or a restructured sentence. Code blocks, URLs, quoted source text, and examples that demonstrate the pattern are exempt.
+- **Syndicate Links scheduled social drafts:** load this skill as the first workflow action, before reading briefs, collecting posts, or drafting. Keep the explicit skill-load event in the session log so the approval request shows that the humanizer pass ran.
+
 ## How to use it in Hermes
 
 The text usually arrives one of three ways:
@@ -43,8 +48,8 @@ Always show the rewrite to the user. For file edits, show a diff or the changed 
 
 When given text to humanize:
 
-1. **Identify AI patterns.** Scan for the 34 patterns listed below.
-2. **Rewrite problematic sections.** Replace AI-isms with natural alternatives.
+1. **Identify AI patterns.** Scan for the 37 patterns listed below.
+2. **Rewrite, don't delete.** Replace AI-isms with natural alternatives while covering everything the original covers. Preserve the original topic, perspective, and approximate level of detail.
 3. **Preserve meaning.** Keep the core message intact.
 4. **Maintain voice.** Match the intended tone (formal, casual, technical, and so on). If a voice sample was provided, match it specifically.
 5. **Add soul.** Removing bad patterns is only half the job; the rewrite also needs real personality. See PERSONALITY AND SOUL below.
@@ -75,6 +80,8 @@ If the user provides a writing sample (their own previous writing), analyze it b
 ## PERSONALITY AND SOUL
 
 Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as obvious as slop. Good writing has a human behind it.
+
+**Apply this section only when the content and the author's voice call for it:** blog posts, essays, opinion, and personal writing. For encyclopedic, technical, legal, or reference text, neutral and plain is the correct human voice. Do not inject opinions or first person there.
 
 ### Signs of soulless writing (even if technically "clean"):
 - Every sentence is the same length and structure
@@ -278,9 +285,9 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 
 ## STYLE PATTERNS
 
-### 14. Em Dash Overuse
+### 14. Em and En Dashes
 
-**Problem:** LLMs use em dashes (—) more than humans, mimicking "punchy" sales writing. In practice, most of these can be rewritten more cleanly with commas, periods, or parentheses.
+**Problem:** LLMs use em and en dashes as a default rhythm device, especially in punchy sales writing. In a humanized rewrite, replace them with periods, commas, colons, or parentheses. Do not treat a dash in the source as proof of AI by itself; the detection guidance below requires clusters of tells.
 
 **Before:**
 > The term is primarily promoted by Dutch institutions—not by the people themselves. You don't say "Netherlands, Europe" as an address—yet this mislabeling continues—even in official documents.
@@ -352,7 +359,7 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 
 ### 20. Collaborative Communication Artifacts
 
-**Words to watch:** I hope this helps, Of course!, Certainly!, You're absolutely right!, Would you like..., let me know, here is a...
+**Words to watch:** I hope this helps, Of course!, Certainly!, You're absolutely right!, Would you like..., Want me to...?, Want me to give examples?, Should I continue?, let me know, here is a...
 
 **Problem:** Text meant as chatbot correspondence gets pasted as content.
 
@@ -363,17 +370,23 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 > The French Revolution began in 1789 when financial crisis and food shortages led to widespread unrest.
 
 
-### 21. Knowledge-Cutoff Disclaimers
+### 21. Knowledge-Cutoff Disclaimers and Speculative Gap-Filling
 
-**Words to watch:** as of [date], Up to my last training update, While specific details are limited/scarce..., based on available information...
+**Words to watch:** as of [date], Up to my last training update, While specific details are limited/scarce..., based on available information, not publicly available, maintains a low profile, keeps personal details private, prefers to stay out of the spotlight, likely [grew up/studied/began], it is believed that
 
-**Problem:** AI disclaimers about incomplete information get left in text.
+**Problem:** Models leave knowledge-cutoff disclaimers in text or write paragraphs about not finding a source, then fill the gap with plausible guesses. Say what is not known or cut the sentence. Do not dress a guess up as fact.
 
 **Before:**
 > While specific details about the company's founding are not extensively documented in readily available sources, it appears to have been established sometime in the 1990s.
 
 **After:**
 > The company was founded in 1994, according to its registration documents.
+
+**Before (speculative gap-fill):**
+> Information about her early life is not publicly available, suggesting she maintains a low profile and keeps personal details private. She likely grew up in a middle-class household, which shaped her later interest in education reform.
+
+**After:**
+> Her early life is not documented in the available sources. (Or omit the section.)
 
 
 ### 22. Sycophantic/Servile Tone
@@ -495,7 +508,7 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 > Delete unused code and add the features users are asking for.
 
 
-### 31. Dramatic Fragmentation and Punchy Kickers
+### 31. Manufactured Punchlines, Dramatic Fragmentation, and Punchy Kickers
 
 **Signs to watch:** two- or three-word subjectless sentences used for drama, staccato "X. And Y. And Z." runs, a short quotable line ending every paragraph or section, cutesy appositive fragments ("the catalog, honestly priced")
 
@@ -546,6 +559,74 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 **After:**
 > Many teams start without a testing setup and add one once regressions begin costing real time.
 
+
+### 35. Diff-Anchored Writing
+
+**Problem:** Documentation or comments narrate a change instead of describing the thing as it is. Unless the document is inherently version scoped, such as a changelog, release note, or migration guide, it should make sense without knowing what changed in the last commit.
+
+**Before:**
+> This function was added to replace the previous approach of iterating through all items, which caused O(n²) performance.
+
+**After:**
+> This function uses a hash map for O(1) lookups, avoiding the O(n²) cost of naive iteration.
+
+
+### 36. Aphorism Formulas
+
+**Words to watch:** X is the Y of Z, X becomes a trap, X is not a tool but a mirror, the language of, the currency of, the architecture of
+
+**Problem:** LLMs turn ordinary claims into reusable aphorisms that sound profound without adding precision. Replace the formula with the concrete claim it gestures toward.
+
+**Before:**
+> Symmetry is the language of trust. Efficiency becomes a trap when teams forget the human layer.
+
+**After:**
+> Symmetric layouts often feel more predictable to users. Teams can over-optimize workflows and miss how people actually use them.
+
+
+### 37. Conversational Rhetorical Openers
+
+**Phrases to watch:** Honestly?, Look, Here's the thing, The thing is, Let's be honest, Real talk, when used as standalone hooks or fake-candid pauses before an ordinary point
+
+**Problem:** LLMs use a theatrical pause and reveal to manufacture intimacy before an ordinary claim. A person being honest usually just says the thing.
+
+**Before:**
+> Is it worth the price? Honestly? It depends on how often you'll use it.
+
+**After:**
+> Whether it's worth the price depends on how often you'll use it.
+
+---
+
+## Detection guidance
+
+### What not to flag
+
+A clean human writer can hit several patterns above without using AI. Do not gut legitimate prose based on isolated signals.
+
+- Perfect grammar and consistent style do not prove AI use.
+- Mixed casual and formal registers often reflect a technical writer, a young writer, or a neurodivergent prose style.
+- Bland or dry prose is not automatically AI prose.
+- Formal or academic vocabulary is fine unless the watched words cluster unnaturally.
+- Salutations and sign-offs predate chatbots.
+- Common transitions in isolation are normal.
+- Curly quotes alone are meaningless; macOS, Word, Google Docs, and many content systems add them automatically.
+- A dash or one short emphatic sentence alone is not evidence. Look for formulaic rhythm or repeated fragments.
+- Unsourced claims and complex formatting are common in human writing.
+- Do not rewrite watched phrases inside quotations, titles, proper names, or examples where the phrase is being discussed.
+
+Look for clusters of tells rather than isolated words.
+
+### Signs of human writing to preserve
+
+- Specific, unusual, hard-to-fabricate details
+- Mixed feelings and unresolved tension
+- Dated slang, memes, and subculture references
+- First-person editorial choices the writer can defend
+- Natural variation in sentence length
+- Genuine asides, parentheticals, and self-corrections
+- Text known to predate ChatGPT's public launch on November 30, 2022
+
 ---
 
 ## Process
@@ -554,6 +635,7 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 2. Identify all instances of the patterns above.
 3. Rewrite each problematic section.
 4. Ensure the revised text:
+   - Covers the same ideas and keeps approximately the same level of detail
    - Sounds natural when read aloud
    - Varies sentence structure naturally
    - Uses specific details over vague claims
@@ -563,7 +645,7 @@ Avoiding AI patterns is only half the job. Sterile, voiceless writing is just as
 6. Prompt yourself: "What makes the below so obviously AI generated?"
 7. Answer briefly with the remaining tells (if any).
 8. Prompt yourself: "Now make it not obviously AI generated."
-9. Present the final version (revised after the audit).
+9. Present the final version (revised after the audit) without em or en dashes.
 10. If the text came from a file, apply the edit with `patch` (targeted) or `write_file` (full rewrite) and show the user what changed.
 
 ## Output Format
@@ -578,70 +660,55 @@ Provide:
 ## Full Example
 
 **Before (AI-sounding):**
-> Great question! Here is an essay on this topic. I hope this helps!
+> I recently spent five unforgettable days in Lisbon, and let me tell you, this city completely stole my heart. From the moment I arrived, I knew I was somewhere truly special.
 >
-> AI-assisted coding serves as an enduring testament to the transformative potential of large language models, marking a pivotal moment in the evolution of software development. In today's rapidly evolving technological landscape, these groundbreaking tools—nestled at the intersection of research and practice—are reshaping how engineers ideate, iterate, and deliver, underscoring their vital role in modern workflows.
+> Nestled along the banks of the Tagus River, Lisbon stands as a vibrant testament to Portugal's enduring spirit, where rich history and modern energy intertwine at every turn. The famous hills are challenging, but every climb rewards you with breathtaking views.
 >
-> At its core, the value proposition is clear: streamlining processes, enhancing collaboration, and fostering alignment. It's not just about autocomplete; it's about unlocking creativity at scale, ensuring that organizations can remain agile while delivering seamless, intuitive, and powerful experiences to users. The tool serves as a catalyst. The assistant functions as a partner. The system stands as a foundation for innovation.
+> No trip would be complete without riding Tram 28 through the city's historic neighborhoods. And the food? Simply divine. Eating a warm pastel de nata was a moment I will never forget.
 >
-> Industry observers have noted that adoption has accelerated from hobbyist experiments to enterprise-wide rollouts, from solo developers to cross-functional teams. The technology has been featured in The New York Times, Wired, and The Verge. Additionally, the ability to generate documentation, tests, and refactors showcases how AI can contribute to better outcomes, highlighting the intricate interplay between automation and human judgment.
+> What truly makes Lisbon special isn't just the sights, it's the feeling. Wander away from the main squares and you'll discover sun-drenched alleys, charming tiled facades, and friendly locals, inviting you to slow down and savor every moment.
 >
-> - 💡 **Speed:** Code generation is significantly faster, reducing friction and empowering developers.
-> - 🚀 **Quality:** Output quality has been enhanced through improved training, contributing to higher standards.
-> - ✅ **Adoption:** Usage continues to grow, reflecting broader industry trends.
+> The must-see São Jorge Castle offers stunning views. The queues can be long, but the experience is absolutely worth it for any history buff or curious traveler.
 >
-> While specific details are limited based on available information, it could potentially be argued that these tools might have some positive effect. Despite challenges typical of emerging technologies—including hallucinations, bias, and accountability—the ecosystem continues to thrive. In order to fully realize this potential, teams must align with best practices.
->
-> In conclusion, the future looks bright. Exciting times lie ahead as we continue this journey toward excellence. Let me know if you'd like me to expand on any section!
+> Would I go back? Absolutely. Lisbon isn't just a place to visit, it's a place to fall in love with again and again. ✨
 
 **Draft rewrite:**
-> AI coding assistants speed up some tasks. In a 2024 study by Google, developers using Codex completed simple functions 55% faster than a control group, but showed no improvement on debugging or architectural decisions.
+> I spent five days in Lisbon last October and I am still a little split on it. The city is beautiful, but it is also more tiring than I expected.
 >
-> The tools are good at boilerplate: config files, test scaffolding, repetitive refactors. They are bad at knowing when they are wrong. I have mass-accepted suggestions that compiled, passed lint, and still did the wrong thing because I stopped paying attention.
+> The hills are not a detail. My hotel was in Alfama, which looked great in photos and meant I had to climb a long staircase every time I wanted coffee. By the second day I was planning walks around which direction went downhill.
 >
-> Mira, an engineer at a fintech startup I interviewed, said she uses Copilot "like autocomplete for boring code" but reviews every line before committing. Jake, a senior dev at a larger company, disabled it after it kept suggesting patterns from a deprecated internal library.
+> I rode Tram 28 because everyone says to ride Tram 28. It was crowded and mostly full of people filming the same corners. The pastries were better. I had a warm custard tart in Graça that was worth the hype.
 >
-> The productivity claims are hard to verify. GitHub says Copilot users "accept 30% of suggestions," but acceptance is not correctness, and correctness is not value. The 2024 Uplevel study found no statistically significant difference in pull-request throughput between teams with and without AI assistants.
+> The part I liked most was away from the main squares: laundry, tile, open windows, and people watching football in small cafes. The castle view was good, but the line was too long for what it was.
 >
-> None of this means the tools are useless. It means they are tools. They do not replace judgment, and they do not eliminate the need for tests. If you do not have tests, you cannot tell whether the suggestion is right.
+> I would go back, but in spring and with better shoes.
 
 **What makes the below so obviously AI generated?**
-- The rhythm is still a bit too tidy (clean contrasts, evenly paced paragraphs).
-- The named people and study citations can read like plausible-but-made-up placeholders unless they're real and sourced.
-- The closer leans a touch slogan-y ("If you do not have tests...") rather than sounding like a person talking.
+- The draft is too compressed and drops texture instead of rewriting it.
+- Some sentences explain the contrast too cleanly.
+- The closer is flat and generic rather than a real ending in the same voice.
 
 **Now make it not obviously AI generated.**
-> AI coding assistants can make you faster at the boring parts. Not everything. Definitely not architecture.
+> I spent five days in Lisbon last October and still have mixed feelings about it. Beautiful, yes. Also harder on the knees than anyone warned me.
 >
-> They're great at boilerplate: config files, test scaffolding, repetitive refactors. They're also great at sounding right while being wrong. I've accepted suggestions that compiled, passed lint, and still missed the point because I stopped paying attention.
+> The hills are the whole story and somehow never make the brochures. My hotel was up in Alfama, which photographs beautifully and translates, in practice, to climbing what felt like a six-story staircase every time I wanted coffee. By the second day my calves had opinions. I started planning each walk around which way was downhill, which is a strange way to see a city but probably an honest one.
 >
-> People I talk to tend to land in two camps. Some use it like autocomplete for chores and review every line. Others disable it after it keeps suggesting patterns they don't want. Both feel reasonable.
+> Everyone says to ride Tram 28, so I did, wedged against a stranger's backpack for forty minutes while three tour groups filmed the same corner. I would walk the route next time, or go before breakfast. The custard tarts, though, earn the fuss. I had one at a plain little place in Graça, still warm, and for about thirty seconds I understood why people build trips around pastry.
 >
-> The productivity metrics are slippery. GitHub can say Copilot users "accept 30% of suggestions," but acceptance isn't correctness, and correctness isn't value. If you don't have tests, you're basically guessing.
+> What I did not expect was how quiet the city gets away from the main squares. Two blocks uphill from any plaza it turns into laundry lines, chipped tile, open windows, and old men watching football with the sound turned up. That is the Lisbon I keep thinking about, not the castle.
+>
+> The castle is fine. The view is great, the queue is long, and I spent more time shuffling toward the entrance than looking at anything once I got inside. If I had only two days, I would trade it for an afternoon of getting lost.
+>
+> I would go back, but in spring and with better shoes. Lisbon does not bend over backward to make things easy for you. I think I liked that, even when my legs disagreed.
 
 **Changes made:**
-- Removed chatbot artifacts ("Great question!", "I hope this helps!", "Let me know if...")
-- Removed significance inflation ("testament", "pivotal moment", "evolving landscape", "vital role")
-- Removed promotional language ("groundbreaking", "nestled", "seamless, intuitive, and powerful")
-- Removed vague attributions ("Industry observers")
-- Removed superficial -ing phrases ("underscoring", "highlighting", "reflecting", "contributing to")
-- Removed negative parallelism ("It's not just X; it's Y")
-- Removed rule-of-three patterns and synonym cycling ("catalyst/partner/foundation")
-- Removed false ranges ("from X to Y, from A to B")
-- Removed em dashes, emojis, boldface headers, and curly quotes
-- Removed copula avoidance ("serves as", "functions as", "stands as") in favor of "is"/"are"
-- Removed formulaic challenges section ("Despite challenges... continues to thrive")
-- Removed knowledge-cutoff hedging ("While specific details are limited...")
-- Removed excessive hedging ("could potentially be argued that... might have some")
-- Removed filler phrases and persuasive framing ("In order to", "At its core")
-- Removed generic positive conclusion ("the future looks bright", "exciting times lie ahead")
-- Made the voice more personal and less "assembled" (varied rhythm, fewer placeholders)
+Kept the same first-person travel recap and roughly the same level of detail, but removed the promotional framing, forced enthusiasm, generic conclusion, rhetorical questions, and emoji. Rebuilt it around concrete friction, mixed feelings, uneven rhythm, and specific scenes.
 
 
 ## Attribution
 
 This skill is ported from [blader/humanizer](https://github.com/blader/humanizer) (MIT licensed), which is itself based on [Wikipedia: Signs of AI writing](https://en.wikipedia.org/wiki/Wikipedia:Signs_of_AI_writing), maintained by WikiProject AI Cleanup. The patterns documented there come from observations of thousands of instances of AI-generated text on Wikipedia.
 
-Original author: Siqi Chen ([@blader](https://github.com/blader)). Original repo: https://github.com/blader/humanizer (version 2.5.1). Ported to Hermes Agent with Hermes-native tool references (`read_file`, `patch`, `write_file`) and guidance for when to load the skill. The original 29 patterns come from the source, and the before/after examples (including the full worked example) are kept as demonstrations. Patterns 30-34 and the "marketing and blog clichés" list added to pattern 7 are Hermes additions and are not part of the upstream source. The skill's own instructional prose has also been lightly edited to follow its own guidance (for example, removing em dashes and negative parallelism from the narration) so the skill models the writing it asks for. Original MIT license preserved in the `LICENSE` file alongside this `SKILL.md`.
+Original author: Siqi Chen ([@blader](https://github.com/blader)). Original repo: https://github.com/blader/humanizer (version 2.8.2). Ported to Hermes Agent with Hermes-native tool references (`read_file`, `patch`, `write_file`) and guidance for when to load the skill. This Hermes edition preserves upstream's content-retention rule, detection guidance, technical-writing restraint, and patterns through version 2.8.2. It also keeps Hermes additions for forced metaphors, rhetorical questions, sentence-opener tics, reassurance kickers, and the marketing and blog clichés list in pattern 7. Original MIT license preserved in the `LICENSE` file alongside this `SKILL.md`.
 
 Key insight from Wikipedia: "LLMs use statistical algorithms to guess what should come next. The result tends toward the most statistically likely result that applies to the widest variety of cases."
