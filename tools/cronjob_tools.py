@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from cron.jobs import (
     AmbiguousJobReference,
     claim_job_for_fire,
+    clear_fire_claim,
     create_job,
     get_job,
     list_jobs,
@@ -31,6 +32,7 @@ from cron.jobs import (
     remove_job,
     resolve_job_ref,
     resume_job,
+    trigger_job,
     update_job,
 )
 
@@ -618,8 +620,11 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
     Returns {"claimed": bool, "success": bool, "error": str|None}.
     """
     job_id = job["id"]
+    execution_id = None
+    owned_claim = None
     try:
         from cron.scheduler import run_one_job
+        from cron.executions import create_execution
 
         # At-most-once claim: bail without running if a tick/other fire owns it.
         if not claim_job_for_fire(job_id):
@@ -636,6 +641,15 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
                 reason = "Job is already being fired by the scheduler; not run again."
             return {"claimed": False, "success": False, "error": reason}
 
+        claimed_job = get_job(job_id) or {}
+        owned_claim = claimed_job.get("fire_claim")
+        execution_id = create_execution(
+            job_id,
+            source="direct",
+            claimed_at=(owned_claim or {}).get("at"),
+        )["id"]
+        job = dict(job, execution_id=execution_id)
+
         # run_one_job records last_run_at/last_status via mark_job_run (which
         # also clears the fire claim) and returns True iff it processed the job.
         processed = run_one_job(job)
@@ -649,11 +663,31 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
 
     except Exception as e:
         logger.error("Failed to execute cron job %s immediately: %s", job_id, e)
+        if execution_id:
+            try:
+                from cron.executions import finish_execution
+                finish_execution(execution_id, success=False, error=str(e))
+            except Exception:
+                pass
         try:
             mark_job_run(job_id, False, str(e))
         except Exception:
             pass
         return {"claimed": True, "success": False, "error": str(e)}
+    except BaseException:
+        from cron.executions import mark_execution_unknown
+
+        if execution_id:
+            mark_execution_unknown(
+                execution_id,
+                error=(
+                    "Manual cron execution was interrupted before completion; "
+                    "whether side effects ran is unknown."
+                ),
+            )
+        if isinstance(owned_claim, dict):
+            clear_fire_claim(job_id, expected_claim=owned_claim)
+        raise
 
 
 def cronjob(
@@ -835,6 +869,16 @@ def cronjob(
             _notify_provider_jobs_changed_safe()
             return json.dumps({"success": True, "job": _format_job(updated)}, indent=2)
 
+        if normalized in {"queue", "enqueue"}:
+            updated = trigger_job(job_id)
+            if not updated:
+                return tool_error(f"Failed to queue job '{job_id}'", success=False)
+            _notify_provider_jobs_changed_safe()
+            result = _format_job(updated)
+            result["queued"] = True
+            result["executed"] = False
+            return json.dumps({"success": True, "job": result}, indent=2)
+
         if normalized in {"run", "run_now", "trigger"}:
             # Execute the job immediately rather than only scheduling it for the
             # next scheduler tick — a manual `run` should actually run, even when
@@ -973,7 +1017,9 @@ CRONJOB_SCHEMA = {
 
 Use action='create' to schedule a new job from a prompt or one or more skills.
 Use action='list' to inspect jobs.
-Use action='update', 'pause', 'resume', 'remove', or 'run' to manage an existing job.
+Use action='update', 'pause', 'resume', 'remove', 'queue', or 'run' to manage an existing job.
+Use action='queue' for long-running jobs: it marks the job due and returns so the
+persistent scheduler owns execution. Use action='run' only when inline execution is required.
 
 To stop a job the user no longer wants: first action='list' to find the job_id, then action='remove' with that job_id. Never guess job IDs — always list first.
 
@@ -991,11 +1037,11 @@ Important safety rule: cron-run sessions should not recursively schedule more cr
         "properties": {
             "action": {
                 "type": "string",
-                "description": "One of: create, list, update, pause, resume, remove, run. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
+                "description": "One of: create, list, update, pause, resume, remove, queue, run. queue marks a job due for the persistent scheduler and returns immediately; run executes inline. When action=create, the 'schedule' and 'prompt' fields are REQUIRED."
             },
             "job_id": {
                 "type": "string",
-                "description": "Required for update/pause/resume/remove/run"
+                "description": "Required for update/pause/resume/remove/queue/run"
             },
             "prompt": {
                 "type": "string",

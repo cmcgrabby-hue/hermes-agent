@@ -1803,6 +1803,25 @@ def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
         return False
 
 
+def clear_fire_claim(job_id: str, *, expected_claim: Dict[str, Any]) -> bool:
+    """Clear one external-fire claim only when its full value still matches.
+
+    The compare-and-clear prevents a late cleanup from erasing a replacement
+    owner's newer claim after the original runner died.
+    """
+    with _jobs_lock():
+        jobs = load_jobs()
+        for job in jobs:
+            if job.get("id") != job_id:
+                continue
+            if job.get("fire_claim") != expected_claim:
+                return False
+            job["fire_claim"] = None
+            save_jobs(jobs)
+            return True
+    return False
+
+
 def get_due_jobs() -> List[Dict[str, Any]]:
     """Get all jobs that are due to run now.
 

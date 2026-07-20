@@ -3927,6 +3927,15 @@ def tick(
         return 0
 
     try:
+        from cron.executions import reconcile_interrupted_executions
+
+        recovered = reconcile_interrupted_executions()
+        if recovered:
+            logger.warning(
+                "Marked %d interrupted cron execution(s) unknown during tick",
+                recovered,
+            )
+
         if can_dispatch is not None and not can_dispatch():
             logger.debug("Cron dispatch paused while gateway drains existing work")
             return 0

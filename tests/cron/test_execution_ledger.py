@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -154,6 +155,75 @@ def test_recovery_rejects_recycled_pid(monkeypatch, tmp_path):
 
     assert executions.recover_interrupted_executions() == 1
     assert executions.latest_execution("recycled")["status"] == "unknown"
+
+
+def test_periodic_recovery_clears_only_matching_expired_direct_claim(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    import cron.jobs as jobs
+    from hermes_time import now as hermes_now
+
+    with jobs.use_cron_store(tmp_path):
+        job = jobs.create_job(prompt="ship", schedule="every 1h", name="shipping")
+        claim_at = (hermes_now() - timedelta(minutes=10)).isoformat()
+        claim = {"at": claim_at, "by": "test-host:999999"}
+        jobs.update_job(job["id"], {"fire_claim": claim})
+        before = jobs.get_job(job["id"])
+
+        record = executions.create_execution(job["id"], source="direct")
+        executions.mark_execution_running(record["id"])
+        with sqlite3.connect(executions.EXECUTIONS_FILE) as conn:
+            conn.execute(
+                """UPDATE executions
+                   SET process_id=?, pid=?, process_started_at=?, claimed_at=?
+                   WHERE id=?""",
+                ("dead-owner", 999999, -1, claim_at, record["id"]),
+            )
+
+        assert executions.reconcile_interrupted_executions() == 1
+        after = jobs.get_job(job["id"])
+        assert after["fire_claim"] is None
+        assert {k: v for k, v in after.items() if k != "fire_claim"} == {
+            k: v for k, v in before.items() if k != "fire_claim"
+        }
+        assert executions.latest_execution(job["id"])["status"] == "unknown"
+
+
+def test_periodic_recovery_preserves_replacement_fire_claim(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    import cron.jobs as jobs
+    from hermes_time import now as hermes_now
+
+    with jobs.use_cron_store(tmp_path):
+        job = jobs.create_job(prompt="ship", schedule="every 1h", name="shipping")
+        execution_at = (hermes_now() - timedelta(minutes=10)).isoformat()
+        replacement = {"at": hermes_now().isoformat(), "by": "test-host:12345"}
+        jobs.update_job(job["id"], {"fire_claim": replacement})
+
+        record = executions.create_execution(job["id"], source="direct")
+        with sqlite3.connect(executions.EXECUTIONS_FILE) as conn:
+            conn.execute(
+                """UPDATE executions
+                   SET process_id=?, pid=?, process_started_at=?, claimed_at=?
+                   WHERE id=?""",
+                ("dead-owner", 999999, -1, execution_at, record["id"]),
+            )
+
+        assert executions.reconcile_interrupted_executions() == 1
+        assert jobs.get_job(job["id"])["fire_claim"] == replacement
+
+
+def test_tick_runs_periodic_execution_reconciliation(monkeypatch):
+    import cron.scheduler as scheduler
+    import cron.executions as executions
+
+    calls = []
+    monkeypatch.setattr(
+        executions, "reconcile_interrupted_executions", lambda: calls.append(True) or 0
+    )
+    monkeypatch.setattr(scheduler, "get_due_jobs", lambda: [])
+
+    assert scheduler.tick(verbose=False) == 0
+    assert calls == [True]
 
 
 def test_restart_marks_interrupted_execution_unknown_without_requeue(tmp_path):

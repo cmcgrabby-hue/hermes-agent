@@ -9,6 +9,8 @@ blocking a concurrent tick) and fires it inline via the shared run_one_job body.
 import json
 from unittest.mock import patch
 
+import pytest
+
 from tools.cronjob_tools import cronjob, _execute_job_now
 
 
@@ -79,3 +81,30 @@ class TestCronjobRunExecutesImmediately:
         assert res["success"] is False
         assert "boom" in res["error"]
         m_mark.assert_called_once()
+
+    def test_queue_marks_due_without_inline_execution(self):
+        queued = dict(_JOB, next_run_at="now")
+        with patch("tools.cronjob_tools.resolve_job_ref", return_value=dict(_JOB)), \
+             patch("tools.cronjob_tools.trigger_job", return_value=queued) as m_queue, \
+             patch("tools.cronjob_tools._execute_job_now") as m_run:
+            out = json.loads(cronjob(action="queue", job_id="job-run-1"))
+
+        assert out["success"] is True
+        assert out["job"]["queued"] is True
+        assert out["job"]["executed"] is False
+        m_queue.assert_called_once_with("job-run-1")
+        m_run.assert_not_called()
+
+    def test_execute_job_now_interrupt_marks_unknown_and_clears_owned_claim(self):
+        claim = {"at": "2026-07-20T07:00:00-07:00", "by": "host:123"}
+        with patch("tools.cronjob_tools.claim_job_for_fire", return_value=True), \
+             patch("tools.cronjob_tools.get_job", return_value={**_JOB, "fire_claim": claim}), \
+             patch("cron.executions.create_execution", return_value={"id": "exec-1"}), \
+             patch("cron.scheduler.run_one_job", side_effect=KeyboardInterrupt), \
+             patch("cron.executions.mark_execution_unknown") as m_unknown, \
+             patch("tools.cronjob_tools.clear_fire_claim") as m_clear:
+            with pytest.raises(KeyboardInterrupt):
+                _execute_job_now(dict(_JOB))
+
+        m_unknown.assert_called_once()
+        m_clear.assert_called_once_with("job-run-1", expected_claim=claim)

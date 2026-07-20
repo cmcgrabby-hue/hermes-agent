@@ -12,6 +12,7 @@ import os
 import sqlite3
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +24,12 @@ MAX_TERMINAL_EXECUTIONS = 1000
 _TERMINAL_STATES = ("completed", "failed", "unknown")
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
+_DIRECT_FIRE_CLAIM_TTL_SECONDS = 300
+_INTERRUPTED_ERROR = (
+    "Scheduler recovery after restart or periodic reconciliation found that "
+    "the execution owner exited before writing a durable terminal state; "
+    "whether side effects ran is unknown."
+)
 
 
 def _connect() -> sqlite3.Connection:
@@ -96,9 +103,11 @@ def _prune_unlocked(conn: sqlite3.Connection) -> None:
     )
 
 
-def create_execution(job_id: str, *, source: str) -> Dict[str, Any]:
+def create_execution(
+    job_id: str, *, source: str, claimed_at: Optional[str] = None,
+) -> Dict[str, Any]:
     """Persist a claimed attempt before executor/provider dispatch."""
-    now = _hermes_now().isoformat()
+    now = str(claimed_at or _hermes_now().isoformat())
     execution_id = uuid.uuid4().hex
     pid = os.getpid()
     with _lock, _connect() as conn:
@@ -153,13 +162,34 @@ def finish_execution(
         ).fetchone())
 
 
-def recover_interrupted_executions() -> int:
-    """Mark provably abandoned attempts unknown without scheduling retries."""
+def mark_execution_unknown(
+    execution_id: str, *, error: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Classify an interrupted attempt without implying failure or retry."""
     now = _hermes_now().isoformat()
-    changed = 0
+    with _lock, _connect() as conn:
+        cur = conn.execute(
+            """UPDATE executions SET status='unknown', finished_at=?, error=?
+               WHERE id=? AND status IN ('claimed','running')""",
+            (now, str(error or _INTERRUPTED_ERROR), execution_id),
+        )
+        if cur.rowcount != 1:
+            return None
+        _prune_unlocked(conn)
+        return _record(conn.execute(
+            "SELECT * FROM executions WHERE id=?", (execution_id,)
+        ).fetchone())
+
+
+def _recover_interrupted_execution_records() -> List[Dict[str, Any]]:
+    """Mark provably abandoned attempts unknown and return changed records."""
+    now = _hermes_now().isoformat()
+    recovered: List[Dict[str, Any]] = []
     with _lock, _connect() as conn:
         rows = conn.execute(
-            """SELECT id, process_id, pid, process_started_at FROM executions
+            """SELECT id, job_id, source, process_id, pid, process_started_at,
+                      claimed_at
+               FROM executions
                WHERE status IN ('claimed','running')"""
         ).fetchall()
         for row in rows:
@@ -170,15 +200,69 @@ def recover_interrupted_executions() -> int:
             cur = conn.execute(
                 """UPDATE executions SET status='unknown', finished_at=?, error=?
                    WHERE id=? AND status IN ('claimed','running')""",
-                (now,
-                 "Scheduler restarted after this execution's owner exited before a durable "
-                 "terminal state; whether side effects ran is unknown.",
-                 row["id"]),
+                (now, _INTERRUPTED_ERROR, row["id"]),
             )
-            changed += cur.rowcount
-        if changed:
+            if cur.rowcount:
+                recovered.append(dict(row))
+        if recovered:
             _prune_unlocked(conn)
-    return changed
+    return recovered
+
+
+def recover_interrupted_executions() -> int:
+    """Mark provably abandoned attempts unknown without scheduling retries."""
+    return len(_recover_interrupted_execution_records())
+
+
+def _matching_expired_fire_claim(record: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the exact stale claim owned by an interrupted direct execution."""
+    if record.get("source") != "direct":
+        return None
+    try:
+        from cron.jobs import get_job
+
+        claim = (get_job(str(record["job_id"])) or {}).get("fire_claim")
+        if not isinstance(claim, dict):
+            return None
+        owner = str(claim.get("by") or "")
+        if owner.rsplit(":", 1)[-1] != str(record["pid"]):
+            return None
+        if str(claim["at"]) != str(record["claimed_at"]):
+            return None
+        claim_at = datetime.fromisoformat(str(claim["at"]))
+        now = _hermes_now()
+        if claim_at.tzinfo is None:
+            claim_at = claim_at.replace(tzinfo=now.tzinfo)
+        age = (now - claim_at).total_seconds()
+        if age < _DIRECT_FIRE_CLAIM_TTL_SECONDS:
+            return None
+        return claim
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def reconcile_interrupted_executions() -> int:
+    """Recover dead owners and clear only their matching expired fire claims.
+
+    Unknown direct executions are reconsidered on later passes so a claim that
+    was still inside its five-minute safety window when its owner died is
+    cleared as soon as it expires. This never schedules a retry.
+    """
+    recovered = _recover_interrupted_execution_records()
+    with _lock, _connect() as conn:
+        candidates = conn.execute(
+            """SELECT id, job_id, source, pid, claimed_at FROM executions
+               WHERE status='unknown' AND source='direct'
+               ORDER BY claimed_at DESC, id DESC LIMIT 100"""
+        ).fetchall()
+    from cron.jobs import clear_fire_claim
+
+    for row in candidates:
+        record = dict(row)
+        claim = _matching_expired_fire_claim(record)
+        if claim is not None:
+            clear_fire_claim(str(record["job_id"]), expected_claim=claim)
+    return len(recovered)
 
 
 def list_executions(
