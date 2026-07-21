@@ -11,6 +11,7 @@ import pytest
 
 pytest.importorskip("numpy")  # retrieval module imports numpy indirectly
 
+from plugins.memory.holographic import HolographicMemoryProvider
 from plugins.memory.holographic.retrieval import FactRetriever
 from plugins.memory.holographic.store import MemoryStore
 
@@ -127,3 +128,37 @@ def test_prefetch_stopword_only_query_empty(retriever_with_facts):
     results = retriever_with_facts.search("the and of")
     # Either zero results or it errored-gracefully to [] — both are fine
     assert isinstance(results, list)
+
+
+@pytest.fixture
+def provider_with_fact(tmp_path):
+    db_path = tmp_path / "provider_facts.db"
+    provider = HolographicMemoryProvider(
+        {"db_path": str(db_path), "prefetch_enabled": False}
+    )
+    provider.initialize("test-session")
+    assert provider._store is not None
+    provider._store.add_fact("Cloudflare API token lives in the keychain.")
+    yield provider
+    provider.shutdown()
+
+
+def test_holographic_prefetch_disabled_by_default(provider_with_fact):
+    """Passive recall must not inject memory context unless explicitly enabled."""
+    assert provider_with_fact.prefetch("Cloudflare") == ""
+
+
+def test_holographic_prefetch_can_be_enabled(tmp_path):
+    db_path = tmp_path / "provider_facts_enabled.db"
+    provider = HolographicMemoryProvider(
+        {"db_path": str(db_path), "prefetch_enabled": True}
+    )
+    provider.initialize("test-session")
+    try:
+        assert provider._store is not None
+        provider._store.add_fact("Cloudflare API token lives in the keychain.")
+        result = provider.prefetch("Cloudflare")
+        assert "## Holographic Memory" in result
+        assert "Cloudflare API token" in result
+    finally:
+        provider.shutdown()
