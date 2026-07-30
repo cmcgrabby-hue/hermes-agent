@@ -1547,6 +1547,30 @@ class TestGracefulFallback:
             assert result == []
 
 
+class TestReconnectToolPublication:
+    def test_ready_server_republishes_tools_after_parking(self):
+        """A revived server restores tools that parking removed."""
+        from tools.mcp_tool import MCPServerTask
+        from tools.registry import registry
+
+        server = MCPServerTask("revived")
+        server._config = {}
+        server._tools = [_make_mcp_tool(
+            name="ping",
+            description="Ping",
+            input_schema={"type": "object", "properties": {}},
+        )]
+        server._registered_tool_names = []
+        server._ready.set()
+
+        server._register_discovered_tools_if_needed()
+        try:
+            assert server._registered_tool_names == ["mcp__revived__ping"]
+            assert registry.get_entry("mcp__revived__ping") is not None
+        finally:
+            server._deregister_tools()
+
+
 # ---------------------------------------------------------------------------
 # Shutdown (public API)
 # ---------------------------------------------------------------------------
