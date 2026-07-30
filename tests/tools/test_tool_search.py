@@ -304,6 +304,32 @@ class TestBridgeDispatch:
         )
         assert "error" in json.loads(result)
 
+    def test_tool_search_explains_deferred_invocation_path(self, monkeypatch):
+        from tools import tool_search
+        tool_def = _td("mcp__demo__remote_capability", "Remote capability")
+        monkeypatch.setattr(tool_search, "classify_tools", lambda _: ([], [tool_def]))
+        result = json.loads(tool_search.dispatch_tool_search(
+            {"query": "remote capability"},
+            current_tool_defs=[tool_def],
+        ))
+        assert result["matches"][0]["name"] == "mcp__demo__remote_capability"
+        assert "tool_call" in result["next_step"]
+        assert "not exposed as direct endpoints" in result["next_step"]
+
+    def test_tool_describe_points_to_tool_call(self, monkeypatch):
+        from tools import tool_search
+        name = "mcp__demo__remote_capability"
+        tool_def = _td(name, "Remote capability")
+        monkeypatch.setattr(tool_search, "is_deferrable_tool_name", lambda _: True)
+        monkeypatch.setattr(tool_search, "classify_tools", lambda _: ([], [tool_def]))
+        result = json.loads(tool_search.dispatch_tool_describe(
+            {"name": name},
+            current_tool_defs=[tool_def],
+        ))
+        assert result["next_step"]["tool"] == "tool_call"
+        assert result["next_step"]["arguments"]["name"] == name
+        assert "Do not look for" in result["next_step"]["instruction"]
+
     def test_resolve_underlying_call_parses_object_args(self):
         from tools.tool_search import resolve_underlying_call
         name, args, err = resolve_underlying_call({
@@ -535,4 +561,3 @@ class TestRegression_ToolsetScoping:
         assert "mcp_helper_op" in names
         # core tools are never deferrable
         assert "terminal" not in names
-

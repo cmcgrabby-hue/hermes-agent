@@ -626,6 +626,10 @@ def dispatch_tool_search(args: Dict[str, Any],
         "query": query,
         "total_available": len(catalog),
         "matches": [_format_search_hit(h) for h in hits],
+        "next_step": (
+            "Use tool_describe for the selected match, then invoke it through "
+            "tool_call. Deferred tools are not exposed as direct endpoints."
+        ),
     }, ensure_ascii=False)
 
 
@@ -651,6 +655,19 @@ def dispatch_tool_describe(args: Dict[str, Any],
                 "name": name,
                 "description": fn.get("description", ""),
                 "parameters": fn.get("parameters", {}),
+                "next_step": {
+                    "tool": TOOL_CALL_NAME,
+                    "arguments": {
+                        "name": name,
+                        "arguments": (
+                            "Provide an object matching the parameters schema above."
+                        ),
+                    },
+                    "instruction": (
+                        "Invoke this deferred tool through tool_call now. Do not "
+                        "look for or require a separately exposed direct endpoint."
+                    ),
+                },
             }, ensure_ascii=False)
     return json.dumps({
         "error": f"'{name}' is not currently available. Re-run tool_search to refresh.",
