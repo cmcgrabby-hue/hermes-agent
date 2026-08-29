@@ -1487,7 +1487,7 @@ class TestRunJobSessionPersistence:
         assert final_response == "all good"
 
     def test_run_job_delivers_max_iteration_fallback_summary(self, tmp_path):
-        """Cron should deliver a usable max-iteration fallback summary.
+        """Cron should preserve a usable max-iteration fallback summary.
 
         A cron run can exhaust the iteration budget, get a final text summary
         from the no-tools fallback call, and still have ``completed=False`` in
@@ -1527,8 +1527,8 @@ class TestRunJobSessionPersistence:
 
             success, output, final_response, error = run_job(job)
 
-        assert success is True
-        assert error is None
+        assert success is False
+        assert "iteration limit" in error
         assert final_response == "final fallback report"
         assert "final fallback report" in output
         assert "(FAILED)" not in output
@@ -2575,7 +2575,7 @@ class TestSilentDelivery:
         with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
              patch("cron.scheduler.run_job", return_value=(True, "# output", "[SILENT]", None)), \
              patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
-             patch("cron.scheduler._deliver_result") as deliver_mock, \
+             patch("cron.scheduler._deliver_result", return_value=None) as deliver_mock, \
              patch("cron.scheduler.mark_job_run"):
             from cron.scheduler import tick
             with caplog.at_level(logging.INFO, logger="cron.scheduler"):
@@ -2671,6 +2671,33 @@ class TestSilentDelivery:
             from cron.scheduler import tick
             tick(verbose=False)
         deliver_mock.assert_called_once()
+
+    def test_incomplete_job_delivers_preserved_fallback(self):
+        """A turn-cap fallback stays visible while the job remains failed."""
+        with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \
+             patch(
+                 "cron.scheduler.run_job",
+                 return_value=(
+                     False,
+                     "# output",
+                     "bounded fallback report",
+                     "Agent reached the iteration limit",
+                 ),
+             ), \
+             patch("cron.scheduler.save_job_output", return_value="/tmp/out.md"), \
+             patch("cron.scheduler._deliver_result", return_value=None) as deliver_mock, \
+             patch("cron.scheduler.mark_job_run") as mark_mock:
+            from cron.scheduler import tick
+            tick(verbose=False)
+
+        deliver_mock.assert_called_once()
+        assert deliver_mock.call_args.args[1] == "bounded fallback report"
+        mark_mock.assert_called_once_with(
+            "monitor-job",
+            False,
+            "Agent reached the iteration limit",
+            delivery_error=None,
+        )
 
     def test_output_saved_even_when_delivery_suppressed(self):
         with patch("cron.scheduler.get_due_jobs", return_value=[self._make_job()]), \

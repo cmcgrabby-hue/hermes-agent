@@ -3534,8 +3534,15 @@ def run_job(
         if max_iteration_summary:
             logger.warning(
                 "Job '%s' reached the iteration limit but produced a final fallback response; "
-                "delivering the response instead of failing the cron run",
+                "delivering the response and marking the cron run incomplete",
                 job_name,
+            )
+
+        completion_error = None
+        if max_iteration_summary:
+            completion_error = (
+                f"Agent reached the iteration limit ({turn_exit_reason}) before "
+                "reporting completion. The fallback response was preserved."
             )
 
         final_response = result.get("final_response", "") or ""
@@ -3582,6 +3589,10 @@ def run_job(
 {logged_response}
 """
         
+        if completion_error:
+            logger.warning("Job '%s' completed incompletely: %s", job_name, completion_error)
+            return False, output, final_response, completion_error
+
         logger.info("Job '%s' completed successfully", job_name)
         return True, output, final_response, None
         
@@ -3819,7 +3830,11 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             # Deliver the final response to the origin/target chat.
             # If the agent responded with [SILENT], skip delivery (but
             # output is already saved above).  Failed jobs always deliver.
-            deliver_content = final_response if success else _summarize_cron_failure_for_delivery(job, error)
+            # A max-iteration run may still carry a useful fallback report even
+            # though it is correctly classified as incomplete. Preserve that
+            # report for delivery; ordinary failures have no final_response and
+            # continue through the standard failure summarizer.
+            deliver_content = final_response or _summarize_cron_failure_for_delivery(job, error)
             # Treat whitespace-only final responses the same as empty
             # responses: do not deliver a blank message, and let the
             # empty-response guard below mark the run as a soft failure.

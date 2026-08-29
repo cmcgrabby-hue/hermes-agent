@@ -52,6 +52,15 @@ def test_is_session_expired_detects_session_terminated():
     assert _is_session_expired_error(RuntimeError("Session terminated")) is True
 
 
+def test_is_session_expired_detects_session_no_longer_live():
+    """BrowserOS Neo's stale-session wording triggers the same reconnect."""
+    from tools.mcp_tool import _is_session_expired_error
+
+    assert _is_session_expired_error(
+        RuntimeError("MCP session abc123 is no longer live")
+    ) is True
+
+
 def test_is_session_expired_detects_stale_pipe_and_closed_transport_variants():
     """Stdio/AnyIO stale-pipe failures usually surface as closed-resource
     or broken-pipe text, not an HTTP session-expired JSON-RPC error."""

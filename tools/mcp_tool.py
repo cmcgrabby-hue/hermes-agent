@@ -3524,6 +3524,7 @@ _SESSION_EXPIRED_MARKERS: tuple = (
     "session not found",
     "unknown session",
     "session terminated",
+    "is no longer live",
     "closedresourceerror",
     "closed resource",
     "transport is closed",
