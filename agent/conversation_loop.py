@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
 from agent.conversation_compression import conversation_history_after_compression
@@ -173,6 +174,67 @@ def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str
         "model context). If you manage the model through an Ollama Modelfile, "
         "set `PARAMETER num_ctx 65536` there instead."
     )
+
+
+def _anchor_user_query_after_aborted_ollama_compression(
+    agent: Any,
+    api_messages: List[Dict[str, Any]],
+    original_user_message: Any,
+) -> bool:
+    """Keep the active query in Ollama's truncation-safe request tail.
+
+    When compression aborts, Hermes deliberately preserves the full transcript.
+    Ollama may then trim the oldest messages to its runtime context *before* its
+    Qwen chat template runs. A long assistant/tool tail can therefore remove the
+    only user turn even though Hermes' outbound request still contained it,
+    producing ``No user query found in messages``. Add an API-only continuation
+    anchor after the tool tail; the stored transcript remains unchanged.
+    """
+    compressor = getattr(agent, "context_compressor", None)
+    if not getattr(compressor, "_last_compress_aborted", False):
+        return False
+
+    try:
+        parsed = urlparse(str(getattr(agent, "base_url", "") or ""))
+        is_local_ollama = (
+            parsed.hostname in {"127.0.0.1", "localhost", "::1"}
+            and parsed.port == 11434
+        )
+    except ValueError:
+        is_local_ollama = False
+    if not is_local_ollama:
+        return False
+
+    # The first call after a prologue compression abort already ends in the
+    # live user turn. The recovery anchor is needed only after tool execution
+    # has pushed that query back into the truncatable head.
+    if api_messages and api_messages[-1].get("role") == "user":
+        return False
+
+    if isinstance(original_user_message, str):
+        active_query = original_user_message.strip()
+    else:
+        from agent.message_content import flatten_message_text
+
+        active_query = flatten_message_text(original_user_message).strip()
+    if not active_query:
+        active_query = "Continue the most recent unfulfilled user task."
+
+    api_messages.append({
+        "role": "user",
+        "content": (
+            "[COMPRESSION RECOVERY — continue from the existing tool results; "
+            "do not restart completed work.]\n\n"
+            f"{active_query}"
+        ),
+    })
+    logger.warning(
+        "Compression aborted; anchored active user query at Ollama request tail "
+        "before inference (session=%s, messages=%d)",
+        getattr(agent, "session_id", None) or "none",
+        len(api_messages),
+    )
+    return True
 
 
 def _ra():
@@ -1038,6 +1100,12 @@ def run_conversation(
         api_messages = agent._drop_thinking_only_and_merge_users(
             api_messages,
             drop_codex_reasoning_items=agent.api_mode != "codex_responses",
+        )
+
+        _anchor_user_query_after_aborted_ollama_compression(
+            agent,
+            api_messages,
+            original_user_message,
         )
 
         # Normalize message whitespace and tool-call JSON for consistent
